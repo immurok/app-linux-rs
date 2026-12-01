@@ -174,7 +174,8 @@ fn polkitd_uid() -> Option<u32> {
 /// may connect" is no longer the same question as "who may ask for this".
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
 enum Tier {
-    /// PAM authentication. Only root and polkitd run pam_immurok.
+    /// PAM authentication: root, polkitd, or the device owner's own session
+    /// (screen lockers that run PAM in-process).
     Auth,
     /// Harmless read-only status any local process may ask for.
     Public,
@@ -189,6 +190,73 @@ fn tier_of(line: &str) -> Tier {
     match line {
         "STATUS" | "GET:INFO" | "GET:SETTINGS" | "GET:CONN_PARAMS" | "PAIR:STATUS" => Tier::Public,
         _ => Tier::Manage,
+    }
+}
+
+/// Who sent an `AUTH`, from SO_PEERCRED.
+///
+/// The service name in the request is whatever the caller typed, so it only
+/// means something when the caller is trusted to run the real PAM stack.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum AuthCaller {
+    Root,
+    Polkitd,
+    /// Anyone else. `authorize` has already limited this to the active owner.
+    User,
+}
+
+impl AuthCaller {
+    fn classify(peer_uid: Option<u32>, polkitd: Option<u32>) -> Self {
+        match peer_uid {
+            Some(0) => AuthCaller::Root,
+            Some(uid) if polkitd == Some(uid) => AuthCaller::Polkitd,
+            // Unknown credentials get the least trust.
+            _ => AuthCaller::User,
+        }
+    }
+
+    /// Whether the service name this caller sent may be acted on.
+    fn service_is_trusted(self) -> bool {
+        self != AuthCaller::User
+    }
+
+    /// Whether approving this caller may arm the polkit/login follow-up window.
+    fn may_arm_followup(self) -> bool {
+        self == AuthCaller::Root
+    }
+}
+
+/// Whether a caller other than root/polkitd may send `AUTH`.
+///
+/// sudo and polkit run pam_immurok as root/polkitd, but a screen locker that
+/// does PAM in the user's own process (Quickshell-based lockers such as
+/// Omarchy's, swaylock-style lockers) connects as the session user. Such a
+/// caller is accepted only when it is the device owner with an active local
+/// session — the bar pam_unix's unix_chkpwd and fprintd's verify already set
+/// for "check my own credential". `handle_auth` separately requires the AUTH
+/// user field to be the owner, so this never lets one account get a touch
+/// approved for another. `active` is `None` when logind could not answer; we
+/// refuse then, since unlike the management tier there is no harmless
+/// fallback for an authentication request.
+fn auth_caller_allowed(
+    peer_uid: u32,
+    owner: Option<u32>,
+    active: Option<bool>,
+) -> Result<(), String> {
+    match (owner, active) {
+        (Some(o), Some(true)) if o == peer_uid => Ok(()),
+        (Some(o), Some(false)) if o == peer_uid => Err(format!(
+            "uid {} is the owner but has no active session on this machine",
+            peer_uid
+        )),
+        (Some(o), None) if o == peer_uid => Err(format!(
+            "uid {} is the owner but logind could not confirm an active session",
+            peer_uid
+        )),
+        _ => Err(format!(
+            "uid {} may not request AUTH (root, polkitd or the active owner only)",
+            peer_uid
+        )),
     }
 }
 
@@ -252,10 +320,16 @@ async fn authorize(tier: Tier, peer_uid: u32) -> Result<(), String> {
         Tier::Public => Ok(()),
         Tier::Auth => {
             if polkitd_uid() == Some(peer_uid) {
-                Ok(())
-            } else {
-                Err(format!("uid {} may not request AUTH (root/polkitd only)", peer_uid))
+                return Ok(());
             }
+            let owner = crate::session::owner_uid();
+            // Only ask logind about the owner; anyone else is refused anyway.
+            let active = if owner == Some(peer_uid) {
+                crate::session::uid_is_active(peer_uid).await
+            } else {
+                None
+            };
+            auth_caller_allowed(peer_uid, owner, active)
         }
         Tier::Manage => match crate::session::uid_is_active(peer_uid).await {
             Some(true) => Ok(()),
@@ -664,7 +738,10 @@ async fn dispatch_request(
 ) -> Response {
     match request {
         Request::Status => handle_status(coord).await,
-        Request::Auth { user, service } => handle_auth(coord, &user, &service, stream).await,
+        Request::Auth { user, service } => {
+            let caller = AuthCaller::classify(peer_uid_of(stream), polkitd_uid());
+            handle_auth(coord, caller, &user, &service, stream).await
+        }
         Request::FpList => handle_fp_list(coord).await,
         Request::FpEnroll { slot } => handle_fp_enroll(coord, slot, stream).await,
         Request::FpEnrollCancel => handle_fp_enroll_cancel(coord).await,
@@ -740,6 +817,23 @@ async fn handle_status(coord: &Arc<Coordinator>) -> Response {
 
 // ── AUTH ────────────────────────────────────────────────────
 
+/// Which feature toggle decides this `AUTH`.
+///
+/// A normal user's request is always held to the screen-unlock toggle: an
+/// in-session locker is the only thing that path is for, and going by the
+/// name would let the caller pick whichever toggle is on.
+fn is_auth_enabled(
+    settings: &crate::settings::Settings,
+    caller: AuthCaller,
+    service: &str,
+) -> bool {
+    if caller.service_is_trusted() {
+        is_service_allowed(settings, service)
+    } else {
+        settings.unlock_screen
+    }
+}
+
 /// Check if the service is allowed by user settings.
 fn is_service_allowed(settings: &crate::settings::Settings, service: &str) -> bool {
     let s = service.to_lowercase();
@@ -755,6 +849,7 @@ fn is_service_allowed(settings: &crate::settings::Settings, service: &str) -> bo
 
 async fn handle_auth(
     coord: &Arc<Coordinator>,
+    caller: AuthCaller,
     user: &str,
     service: &str,
     stream: &mut UnixStream,
@@ -802,14 +897,15 @@ async fn handle_auth(
     // 1. Check settings
     {
         let settings = coord.settings.read().await;
-        if !is_service_allowed(&settings, service) {
+        if !is_auth_enabled(&settings, caller, service) {
             info!("AUTH denied (service disabled): {}", service);
             return Response::Deny("SERVICE_DISABLED".into());
         }
     }
 
-    // 2. Check pre-auth window (must match service binding)
-    if coord.consume_pre_auth(service).await {
+    // 2. Check pre-auth window (must match service binding). Never for a
+    //    normal user, whose service name proves nothing.
+    if caller.service_is_trusted() && coord.consume_pre_auth(service).await {
         info!("AUTH approved via pre-auth: user={} service={}", user, service);
         return Response::Ok("PRE_AUTH".into());
     }
@@ -835,7 +931,7 @@ async fn handle_auth(
     //    the 0x21 notification arrives via on_fp_match() which can approve the
     //    pending_pam channel, so we don't need to wait for AUTH_REQUEST's own
     //    WAIT_FP → second-touch cycle.
-    let is_graphical = {
+    let is_graphical = caller.service_is_trusted() && {
         let s = service.to_lowercase();
         s.contains("gdm") || s.contains("login") || s == "polkit-1"
     };
@@ -849,7 +945,7 @@ async fn handle_auth(
     // route the next FP match to the wrong PAM request and hang the
     // first one. PAM module sees BUSY and decides whether to retry.
     let (pending_tx, pending_rx) = tokio::sync::oneshot::channel::<bool>();
-    if !coord.try_set_pending_pam(pending_tx).await {
+    if !coord.try_set_pending_pam(pending_tx, caller.may_arm_followup()).await {
         warn!("AUTH busy: another auth in flight (user={} service={})", user, service);
         if showing_ui {
             coord.push_ui("UI:DISMISS").await;
@@ -1528,7 +1624,7 @@ async fn handle_agent_approve(
     // Reuse the same in-flight slot as PAM AUTH — only one fingerprint
     // gate at a time, and overlapping AGENT_APPROVE + sudo must not race.
     let (pending_tx, pending_rx) = tokio::sync::oneshot::channel::<bool>();
-    if !coord.try_set_pending_pam(pending_tx).await {
+    if !coord.try_set_pending_pam(pending_tx, false).await {
         warn!("AGENT_APPROVE: another auth in flight");
         return Response::Error("BUSY".into());
     }
@@ -1750,7 +1846,7 @@ async fn handle_get_api(
 
     // Reuse the PAM in-flight slot — only one fingerprint gate at a time.
     let (pending_tx, pending_rx) = tokio::sync::oneshot::channel::<bool>();
-    if !coord.try_set_pending_pam(pending_tx).await {
+    if !coord.try_set_pending_pam(pending_tx, false).await {
         return "ERROR:BUSY\n".to_string();
     }
     let authorized = api_secret_authorize(coord, idx, pending_rx).await;
@@ -1861,7 +1957,7 @@ async fn handle_get_otp(
     };
 
     let (pending_tx, _pending_rx) = tokio::sync::oneshot::channel::<bool>();
-    if !coord.try_set_pending_pam(pending_tx).await {
+    if !coord.try_set_pending_pam(pending_tx, false).await {
         return "ERROR:BUSY\n".to_string();
     }
     let result = otp_get_inner(coord, idx).await;
@@ -2159,7 +2255,7 @@ async fn handle_key_command(line: &str, coord: &Arc<Coordinator>) -> String {
                 Err(_) => return "ERROR:INVALID_INDEX".to_string(),
             };
             let (pending_tx, _pending_rx) = tokio::sync::oneshot::channel::<bool>();
-            if !coord.try_set_pending_pam(pending_tx).await {
+            if !coord.try_set_pending_pam(pending_tx, false).await {
                 return "ERROR:BUSY".to_string();
             }
             let resp = otp_get_inner(coord, idx).await;
@@ -2360,6 +2456,88 @@ mod request_line_tests {
     fn newline_less_request_from_pam_is_accepted() {
         let line = split_request_chunk(b"AUTH:katsu:sudo").unwrap();
         assert_eq!(line, "AUTH:katsu:sudo");
+    }
+
+    #[test]
+    fn auth_from_active_owner_is_allowed() {
+        assert!(auth_caller_allowed(1000, Some(1000), Some(true)).is_ok());
+    }
+
+    #[test]
+    fn auth_from_owner_without_active_session_is_denied() {
+        assert!(auth_caller_allowed(1000, Some(1000), Some(false)).is_err());
+        assert!(auth_caller_allowed(1000, Some(1000), None).is_err());
+    }
+
+    #[test]
+    fn auth_from_other_user_is_denied() {
+        assert!(auth_caller_allowed(1001, Some(1000), Some(true)).is_err());
+    }
+
+    #[test]
+    fn auth_from_user_without_recorded_owner_is_denied() {
+        assert!(auth_caller_allowed(1000, None, Some(true)).is_err());
+    }
+
+    #[test]
+    fn auth_caller_is_classified_by_uid() {
+        assert_eq!(AuthCaller::classify(Some(0), Some(102)), AuthCaller::Root);
+        assert_eq!(AuthCaller::classify(Some(102), Some(102)), AuthCaller::Polkitd);
+        assert_eq!(AuthCaller::classify(Some(1000), Some(102)), AuthCaller::User);
+        assert_eq!(AuthCaller::classify(Some(1000), None), AuthCaller::User);
+        assert_eq!(AuthCaller::classify(None, None), AuthCaller::User);
+    }
+
+    #[test]
+    fn only_root_may_arm_the_followup_window() {
+        assert!(AuthCaller::Root.may_arm_followup());
+        assert!(!AuthCaller::Polkitd.may_arm_followup());
+        assert!(!AuthCaller::User.may_arm_followup());
+    }
+
+    #[test]
+    fn normal_user_cannot_pick_a_toggle_by_service_name() {
+        let names = ["sudo", "polkit-1", "gdm-password", "swaylock"];
+        let screen_off = crate::settings::Settings {
+            unlock_screen: false,
+            ..Default::default()
+        };
+        let screen_only = crate::settings::Settings {
+            unlock_sudo: false,
+            unlock_polkit: false,
+            ..Default::default()
+        };
+        for name in names {
+            assert!(!is_auth_enabled(&screen_off, AuthCaller::User, name), "{name}");
+            assert!(is_auth_enabled(&screen_only, AuthCaller::User, name), "{name}");
+        }
+        // Trusted callers still go by the service name.
+        assert!(is_auth_enabled(&screen_off, AuthCaller::Root, "sudo"));
+        assert!(!is_auth_enabled(&screen_only, AuthCaller::Root, "sudo"));
+        assert!(!is_auth_enabled(&screen_only, AuthCaller::Polkitd, "polkit-1"));
+    }
+
+    /// An open pre-auth window approves root's polkit request, but not a
+    /// normal user's claiming the same service name.
+    #[tokio::test]
+    async fn normal_user_cannot_ride_a_pre_auth_window() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let coord = Coordinator::new(tx, std::path::PathBuf::from("/tmp/immurok-test"));
+        coord.set_pre_auth(Duration::from_secs(60), &["polkit-1"]).await;
+        // handle_auth insists on the recorded owner when there is one.
+        let uid = crate::session::owner_uid().unwrap_or_else(|| unsafe { libc::getuid() });
+        let user = unsafe {
+            let pw = libc::getpwuid(uid);
+            assert!(!pw.is_null());
+            std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned()
+        };
+        let (mut stream, _peer) = UnixStream::pair().unwrap();
+
+        let root = handle_auth(&coord, AuthCaller::Root, &user, "polkit-1", &mut stream).await;
+        assert!(matches!(root, Response::Ok(ref m) if m == "PRE_AUTH"));
+        // No device in the test, so getting past the window ends here.
+        let normal = handle_auth(&coord, AuthCaller::User, &user, "polkit-1", &mut stream).await;
+        assert!(matches!(normal, Response::Deny(ref m) if m == "NOT_CONNECTED"));
     }
 
     #[test]

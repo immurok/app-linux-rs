@@ -118,6 +118,15 @@ pub enum FpGateEvent {
     Approved,
 }
 
+/// The one PAM/approval request waiting for a touch.
+struct PendingPam {
+    sender: tokio::sync::oneshot::Sender<bool>,
+    /// Whether approving it may arm the polkit/login follow-up window. Only
+    /// true for requests from root: anything a normal user can ask for must
+    /// not turn one touch into a polkit approval.
+    may_arm_followup: bool,
+}
+
 pub struct Coordinator {
     // Shared state
     pub pairing: RwLock<Option<PairingData>>,
@@ -183,7 +192,7 @@ pub struct Coordinator {
     pub fp_diag_tx: broadcast::Sender<immurok_common::fp_diag::DiagMsg>,
 
     // PAM pending auth
-    pending_pam: RwLock<Option<tokio::sync::oneshot::Sender<bool>>>,
+    pending_pam: RwLock<Option<PendingPam>>,
     pre_auth: RwLock<Option<PreAuth>>,
     // Last time an FP match drove a real auth flow (PAM approve or screen
     // unlock). Used by handle_lock_request to suppress the 0x23 long-press
@@ -325,11 +334,12 @@ impl Coordinator {
         let _ = self.fp_match_tx.send(FpMatchEvent { page_id });
 
         // 1. Pending PAM request? → approve
-        if self.approve_pending_pam().await {
+        if let Some(may_arm_followup) = self.approve_pending_pam().await {
             info!("FP match → approved pending PAM request");
             *self.last_auth_flow.write().await = Some(Instant::now());
-            // Screen unlock may trigger follow-up PAM requests (polkit, login)
-            if self.screen_locked.load(Ordering::Relaxed) {
+            // Screen unlock may trigger follow-up PAM requests (polkit, login).
+            // LockedHint is no proof on its own: the session's user can set it.
+            if may_arm_followup && self.screen_locked.load(Ordering::Relaxed) {
                 self.set_pre_auth(
                     Duration::from_secs(immurok_common::protocol::PRE_AUTH_DURATION_SECS),
                     UNLOCK_FOLLOWUP_SERVICES,
@@ -405,28 +415,28 @@ impl Coordinator {
     pub async fn try_set_pending_pam(
         &self,
         sender: tokio::sync::oneshot::Sender<bool>,
+        may_arm_followup: bool,
     ) -> bool {
         let mut pending = self.pending_pam.write().await;
         if pending.is_some() {
             return false;
         }
-        *pending = Some(sender);
+        *pending = Some(PendingPam { sender, may_arm_followup });
         true
     }
 
-    async fn approve_pending_pam(&self) -> bool {
-        let mut pending = self.pending_pam.write().await;
-        if let Some(sender) = pending.take() {
-            let _ = sender.send(true);
-            return true;
-        }
-        false
+    /// Approve the waiting request, if any, and return whether it may arm the
+    /// follow-up window.
+    async fn approve_pending_pam(&self) -> Option<bool> {
+        let pending = self.pending_pam.write().await.take()?;
+        let _ = pending.sender.send(true);
+        Some(pending.may_arm_followup)
     }
 
     pub async fn deny_pending_pam(&self) {
         let mut pending = self.pending_pam.write().await;
-        if let Some(sender) = pending.take() {
-            let _ = sender.send(false);
+        if let Some(pending) = pending.take() {
+            let _ = pending.sender.send(false);
         }
     }
 
@@ -713,6 +723,31 @@ mod tests {
             // Claiming resets progress back to Idle.
             assert_eq!(coord.pair_progress().await, PairProgress::Idle);
         }
+    }
+
+    /// Approve a pending request by touch while the screen reads as locked.
+    async fn touch_while_locked(may_arm_followup: bool) -> Arc<Coordinator> {
+        let coord = new_coordinator();
+        coord.screen_locked.store(true, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(coord.try_set_pending_pam(tx, may_arm_followup).await);
+        coord.on_fp_match(1).await;
+        assert_eq!(rx.await, Ok(true));
+        coord
+    }
+
+    #[tokio::test]
+    async fn root_approval_while_locked_arms_the_followup_window() {
+        let coord = touch_while_locked(true).await;
+        assert!(coord.consume_pre_auth("polkit-1").await);
+        assert!(!coord.consume_pre_auth("sudo").await);
+    }
+
+    #[tokio::test]
+    async fn normal_user_approval_while_locked_arms_nothing() {
+        let coord = touch_while_locked(false).await;
+        assert!(!coord.consume_pre_auth("polkit-1").await);
+        assert!(!coord.consume_pre_auth("login").await);
     }
 
     #[tokio::test]
