@@ -191,6 +191,40 @@ fn tier_of(line: &str) -> Tier {
     }
 }
 
+/// Whether a caller other than root/polkitd may send `AUTH`.
+///
+/// sudo and polkit run pam_immurok as root/polkitd, but a screen locker that
+/// does PAM in the user's own process (Quickshell-based lockers such as
+/// Omarchy's, swaylock-style lockers) connects as the session user. Such a
+/// caller is accepted only when it is the device owner with an active local
+/// session — the bar pam_unix's unix_chkpwd and fprintd's verify already set
+/// for "check my own credential". `handle_auth` separately requires the AUTH
+/// user field to be the owner, so this never lets one account get a touch
+/// approved for another. `active` is `None` when logind could not answer; we
+/// refuse then, since unlike the management tier there is no harmless
+/// fallback for an authentication request.
+fn auth_caller_allowed(
+    peer_uid: u32,
+    owner: Option<u32>,
+    active: Option<bool>,
+) -> Result<(), String> {
+    match (owner, active) {
+        (Some(o), Some(true)) if o == peer_uid => Ok(()),
+        (Some(o), Some(false)) if o == peer_uid => Err(format!(
+            "uid {} is the owner but has no active session on this machine",
+            peer_uid
+        )),
+        (Some(o), None) if o == peer_uid => Err(format!(
+            "uid {} is the owner but logind could not confirm an active session",
+            peer_uid
+        )),
+        _ => Err(format!(
+            "uid {} may not request AUTH (root, polkitd or the active owner only)",
+            peer_uid
+        )),
+    }
+}
+
 /// Decide whether `peer_uid` may issue a request of this tier.
 ///
 /// Management is for whoever is logged in at this machine right now — the
@@ -205,10 +239,16 @@ async fn authorize(tier: Tier, peer_uid: u32) -> Result<(), String> {
         Tier::Public => Ok(()),
         Tier::Auth => {
             if polkitd_uid() == Some(peer_uid) {
-                Ok(())
-            } else {
-                Err(format!("uid {} may not request AUTH (root/polkitd only)", peer_uid))
+                return Ok(());
             }
+            let owner = crate::session::owner_uid();
+            // Only ask logind about the owner; anyone else is refused anyway.
+            let active = if owner == Some(peer_uid) {
+                crate::session::uid_is_active(peer_uid).await
+            } else {
+                None
+            };
+            auth_caller_allowed(peer_uid, owner, active)
         }
         Tier::Manage => match crate::session::uid_is_active(peer_uid).await {
             Some(true) => Ok(()),
@@ -576,7 +616,9 @@ async fn handle_status(coord: &Arc<Coordinator>) -> Response {
 /// Check if the service is allowed by user settings.
 fn is_service_allowed(settings: &crate::settings::Settings, service: &str) -> bool {
     let s = service.to_lowercase();
-    if s.contains("gdm") || s.contains("login") {
+    // "lock": screen lockers with their own PAM service (e.g. Omarchy's
+    // omarchy-lock-fingerprint) follow the screen-unlock toggle, not sudo's.
+    if s.contains("gdm") || s.contains("login") || s.contains("lock") {
         return settings.unlock_screen;
     }
     if s == "polkit-1" {
@@ -2110,6 +2152,38 @@ mod request_line_tests {
     fn newline_less_request_from_pam_is_accepted() {
         let line = split_request_chunk(b"AUTH:katsu:sudo").unwrap();
         assert_eq!(line, "AUTH:katsu:sudo");
+    }
+
+    #[test]
+    fn auth_from_active_owner_is_allowed() {
+        assert!(auth_caller_allowed(1000, Some(1000), Some(true)).is_ok());
+    }
+
+    #[test]
+    fn auth_from_owner_without_active_session_is_denied() {
+        assert!(auth_caller_allowed(1000, Some(1000), Some(false)).is_err());
+        assert!(auth_caller_allowed(1000, Some(1000), None).is_err());
+    }
+
+    #[test]
+    fn auth_from_other_user_is_denied() {
+        assert!(auth_caller_allowed(1001, Some(1000), Some(true)).is_err());
+    }
+
+    #[test]
+    fn auth_from_user_without_recorded_owner_is_denied() {
+        assert!(auth_caller_allowed(1000, None, Some(true)).is_err());
+    }
+
+    #[test]
+    fn lock_screen_services_follow_the_screen_unlock_toggle() {
+        let settings = crate::settings::Settings {
+            unlock_screen: false,
+            ..Default::default()
+        };
+        assert!(!is_service_allowed(&settings, "omarchy-lock-fingerprint"));
+        assert!(!is_service_allowed(&settings, "gdm-password"));
+        assert!(is_service_allowed(&settings, "sudo"));
     }
 
     #[test]
