@@ -173,7 +173,8 @@ fn polkitd_uid() -> Option<u32> {
 /// may connect" is no longer the same question as "who may ask for this".
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Tier {
-    /// PAM authentication. Only root and polkitd run pam_immurok.
+    /// PAM authentication. Root and polkitd may use any AUTH service; the
+    /// active device owner may use only the dedicated screen-lock service.
     Auth,
     /// Harmless read-only status any local process may ask for.
     Public,
@@ -191,13 +192,30 @@ fn tier_of(line: &str) -> Tier {
     }
 }
 
+const LOCK_AUTH_SERVICE: &str = "omarchy-lock-fingerprint";
+
+/// Whether an unprivileged peer may make the narrowly-scoped lock AUTH
+/// request. Root and polkitd remain handled separately by `authorize`.
+fn owner_lock_auth_allowed(
+    peer_uid: u32,
+    owner_uid: Option<u32>,
+    target_uid: Option<u32>,
+    service: &str,
+    active_session: Option<bool>,
+) -> bool {
+    owner_uid == Some(peer_uid)
+        && target_uid == owner_uid
+        && service == LOCK_AUTH_SERVICE
+        && active_session == Some(true)
+}
+
 /// Decide whether `peer_uid` may issue a request of this tier.
 ///
 /// Management is for whoever is logged in at this machine right now — the
 /// device is paired per machine, and the person sitting at it is the one it
 /// belongs to. When logind cannot answer we fall back to the recorded owner
 /// uid rather than denying, so a broken/absent logind does not brick the CLI.
-async fn authorize(tier: Tier, peer_uid: u32) -> Result<(), String> {
+async fn authorize(tier: Tier, peer_uid: u32, line: &str) -> Result<(), String> {
     if peer_uid == 0 {
         return Ok(());
     }
@@ -205,9 +223,26 @@ async fn authorize(tier: Tier, peer_uid: u32) -> Result<(), String> {
         Tier::Public => Ok(()),
         Tier::Auth => {
             if polkitd_uid() == Some(peer_uid) {
+                return Ok(());
+            }
+            let mut fields = line.splitn(4, ':');
+            let _ = fields.next();
+            let user = fields.next();
+            let service = fields.next();
+            let auth_allowed = match (user, service) {
+                (Some(user), Some(service)) => owner_lock_auth_allowed(
+                    peer_uid,
+                    crate::session::owner_uid(),
+                    crate::session::uid_of_user(user),
+                    service,
+                    crate::session::uid_is_active(peer_uid).await,
+                ),
+                _ => false,
+            };
+            if auth_allowed {
                 Ok(())
             } else {
-                Err(format!("uid {} may not request AUTH (root/polkitd only)", peer_uid))
+                Err(format!("uid {} may not request AUTH for this service", peer_uid))
             }
         }
         Tier::Manage => match crate::session::uid_is_active(peer_uid).await {
@@ -320,7 +355,7 @@ async fn handle_client(
     // reset shows up in the CLI as "Connection reset by peer", which tells
     // the user nothing.
     let tier = tier_of(line);
-    if let Err(e) = authorize(tier, peer_uid).await {
+    if let Err(e) = authorize(tier, peer_uid, line).await {
         warn!("Denied {:?} request from uid {}: {}", tier, peer_uid, e);
         let resp = serialize_response(&Response::Deny("NOT_AUTHORIZED".into()));
         let _ = stream.write_all(format!("{}\n", resp).as_bytes()).await;
@@ -576,6 +611,9 @@ async fn handle_status(coord: &Arc<Coordinator>) -> Response {
 /// Check if the service is allowed by user settings.
 fn is_service_allowed(settings: &crate::settings::Settings, service: &str) -> bool {
     let s = service.to_lowercase();
+    if s == LOCK_AUTH_SERVICE {
+        return settings.unlock_screen;
+    }
     if s.contains("gdm") || s.contains("login") {
         return settings.unlock_screen;
     }
@@ -662,10 +700,7 @@ async fn handle_auth(
     //    the 0x21 notification arrives via on_fp_match() which can approve the
     //    pending_pam channel, so we don't need to wait for AUTH_REQUEST's own
     //    WAIT_FP → second-touch cycle.
-    let is_graphical = {
-        let s = service.to_lowercase();
-        s.contains("gdm") || s.contains("login") || s == "polkit-1"
-    };
+    let is_graphical = is_graphical_service(service);
     // The prompt lives in the user's session now. Subscribe to cancels before
     // asking for the dialog so a fast click cannot slip through the gap.
     let mut ui_cancel = coord.ui_cancel_tx.subscribe();
@@ -758,6 +793,11 @@ async fn handle_auth(
         AuthResult::Denied => Response::Deny("FP_DENIED".into()),
         AuthResult::Timeout => Response::Deny("TIMEOUT".into()),
     }
+}
+
+fn is_graphical_service(service: &str) -> bool {
+    let s = service.to_lowercase();
+    s != LOCK_AUTH_SERVICE && (s.contains("gdm") || s.contains("login") || s == "polkit-1")
 }
 
 enum AuthResult {
@@ -2088,6 +2128,69 @@ async fn handle_key_import_inner(
 #[cfg(test)]
 mod request_line_tests {
     use super::*;
+
+    #[test]
+    fn owner_lock_auth_policy_is_scoped_to_active_owner_and_exact_service() {
+        let allowed = |peer, owner, target, service, active| {
+            owner_lock_auth_allowed(peer, owner, target, service, active)
+        };
+        assert!(allowed(
+            1000,
+            Some(1000),
+            Some(1000),
+            "omarchy-lock-fingerprint",
+            Some(true)
+        ));
+        assert!(!allowed(1000, Some(1000), Some(1000), "sudo", Some(true)));
+        assert!(!allowed(
+            1000,
+            Some(1000),
+            Some(1000),
+            "omarchy-lock-fingerprint",
+            Some(false)
+        ));
+        assert!(!allowed(
+            1000,
+            Some(1000),
+            Some(1000),
+            "omarchy-lock-fingerprint",
+            None
+        ));
+        assert!(!allowed(
+            1001,
+            Some(1000),
+            Some(1000),
+            "omarchy-lock-fingerprint",
+            Some(true)
+        ));
+        assert!(!allowed(
+            1000,
+            Some(1000),
+            Some(1001),
+            "omarchy-lock-fingerprint",
+            Some(true)
+        ));
+        assert!(!allowed(
+            1000,
+            None,
+            None,
+            "omarchy-lock-fingerprint",
+            Some(true)
+        ));
+    }
+
+    #[test]
+    fn lock_auth_service_uses_screen_setting_without_graphical_dialog() {
+        let mut settings = crate::settings::Settings::default();
+        settings.unlock_screen = false;
+        settings.unlock_sudo = true;
+        assert!(!is_service_allowed(&settings, LOCK_AUTH_SERVICE));
+        settings.unlock_screen = true;
+        settings.unlock_sudo = false;
+        assert!(is_service_allowed(&settings, LOCK_AUTH_SERVICE));
+        assert!(!is_graphical_service(LOCK_AUTH_SERVICE));
+        assert!(is_graphical_service("gdm-fingerprint"));
+    }
 
     #[test]
     fn request_longer_than_512_bytes_is_kept_whole() {
