@@ -99,7 +99,7 @@ pub fn run_enroll(slot: u8) {
     }
 
     println!(
-        "Enrolling fingerprint slot {} (6 captures — adjust finger position as prompted)",
+        "Enrolling fingerprint slot {} (adjust finger position as prompted)",
         slot
     );
     println!("  Next: {}", step_hint(1));

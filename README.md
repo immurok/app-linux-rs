@@ -18,6 +18,13 @@ sudo dnf install ./immurok-<version>-1.x86_64.rpm       # Fedora
 sudo pacman -U immurok-<version>-1-x86_64.pkg.tar.zst   # Arch
 ```
 
+On Fedora Atomic desktops (Silverblue, Kinoite, Bazzite and other rpm-ostree
+systems), layer the package and reboot:
+
+```bash
+rpm-ostree install ./immurok-<version>-1.x86_64.rpm && systemctl reboot
+```
+
 Upgrading is the same command again. No package for your distribution? See
 [Building from source](docs/install-from-source.md).
 
@@ -64,9 +71,10 @@ Linux 5.10+, a BLE 4.2+ adapter, systemd (the daemon is a system service, the
 session agent a per-user one), PAM 1.4+, polkit 0.120+, and a GTK4-capable
 desktop.
 
-Screen unlock relies on the locker setting logind's `LockedHint`, which GNOME
-and KDE do. swaylock, i3lock and similar lockers are not detected, so the touch
-does nothing there; `sudo` and polkit still work.
+Screen unlock relies on logind's `LockedHint` for the session. GNOME and KDE
+set it themselves; on Cinnamon the session agent sets it from the screensaver's
+state. swaylock, i3lock and similar lockers are not detected, so the touch does
+nothing there; `sudo` and polkit still work.
 
 > musl distributions (Alpine, Void musl) are not supported — the PAM module needs glibc.
 

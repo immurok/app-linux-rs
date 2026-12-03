@@ -1,6 +1,7 @@
 #!/bin/sh
 # postinstall — 全新安装与升级走同一条幂等路径。每步 best-effort，永不非零退出。
 main() {
+    phase=$(pkg_phase postinstall "$@")
     # 专用系统用户。systemd-sysusers 不需要 systemd 在跑，chroot 里也能建。
     run systemd-sysusers immurok.conf
     # BlueZ 授权来自我们的 D-Bus policy；有些发行版另外按组放行，两条都占上。
@@ -28,6 +29,11 @@ main() {
             # restart 而不是 start：也能在未运行时启动，且升级时替换旧二进制。
             run systemctl --user --machine="$u@" restart immurok-session-agent.service
         done
+    elif [ "$phase" = fresh ]; then
+        # 没有运行中的 systemd：rpm-ostree 分层安装、镜像构建、chroot。上面的
+        # enable 全被跳过，不补这一步的话重启后 daemon 和 session-agent 都不会起。
+        # 只在全新安装时做：升级不该把用户手动 disable 的单元再打开。
+        preset_units
     fi
     # 常驻的 immurok-gui（--gapplication-service）跑的还是旧二进制，GApplication
     # 会把之后每次启动都转发给它。结束掉，下次启动由 D-Bus 拉起新版本。

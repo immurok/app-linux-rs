@@ -55,6 +55,7 @@ for f in /usr/bin/immurok-daemon /usr/bin/immurok-cli /usr/bin/imk /usr/bin/immu
          /usr/bin/immurok-gui /usr/bin/immurok-auth-dialog /usr/bin/immurok-pam-helper /usr/bin/ble-notify-helper.py \
          /usr/lib/systemd/system/immurok-daemon.service /usr/lib/systemd/user/immurok-session-agent.service \
          /usr/lib/sysusers.d/immurok.conf /usr/lib/tmpfiles.d/immurok.conf \
+         /usr/lib/systemd/system-preset/80-immurok.preset /usr/lib/systemd/user-preset/80-immurok.preset \
          /usr/share/dbus-1/system.d/immurok.conf /usr/share/dbus-1/services/com.immurok.Settings.service \
          /usr/share/polkit-1/rules.d/49-immurok.rules /usr/share/polkit-1/actions/com.immurok.pam-helper.policy \
          /usr/share/applications/com.immurok.Settings.desktop /etc/xdg/autostart/com.immurok.Settings.desktop \
@@ -73,6 +74,16 @@ fi
 getent passwd immurok >/dev/null || fail "sysusers did not create user immurok"
 ok "policy substituted, no /usr/local, user immurok exists"
 
+# 容器里没有 systemd 在跑，和 rpm-ostree 分层安装走的是同一条离线路径：
+# postinstall 应当靠 preset 把两个单元启用。
+if command -v systemctl >/dev/null 2>&1; then
+    [ -L /etc/systemd/system/multi-user.target.wants/immurok-daemon.service ] \
+        || fail "offline install did not enable immurok-daemon (preset)"
+    [ -L /etc/systemd/user/default.target.wants/immurok-session-agent.service ] \
+        || fail "offline install did not enable immurok-session-agent (preset)"
+    ok "offline install enabled both units via preset"
+fi
+
 /usr/bin/immurok-cli --version | grep -q immurok-cli || fail "immurok-cli --version"
 /usr/bin/imk --version | grep -q imk || fail "imk --version"
 python3 -c 'import dbus_fast, gi' || fail "python runtime deps (dbus_fast / gi)"
@@ -89,5 +100,7 @@ systemd-analyze --user verify /usr/lib/systemd/user/immurok-session-agent.servic
 $REMOVE
 [ -e /usr/bin/immurok-daemon ] && fail "binary still present after remove"
 [ -e "$PAM_DIR/pam_immurok.so" ] && fail "PAM module still present after remove"
+[ -L /etc/systemd/system/multi-user.target.wants/immurok-daemon.service ] && fail "daemon enable link left after remove"
+[ -L /etc/systemd/user/default.target.wants/immurok-session-agent.service ] && fail "session-agent enable link left after remove"
 ok "removed cleanly"
 echo "ALL PASS ($ID $(uname -m))"

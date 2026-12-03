@@ -3,6 +3,45 @@
 All notable changes to the immurok Linux companion (daemon, CLI/TUI and PAM
 module) are documented here. Versions follow the workspace crate version.
 
+## Unreleased
+
+### Security
+
+- Daemon: the 0.9.4 fix took BLE frames out of the info log, but at info
+  level (`RUST_LOG=immurok=info`) the daemon still logged every socket
+  request verbatim. `KEY:IMPORT` / `KEY:OTP_IMPORT` / `KEY:API_IMPORT` carry
+  the SSH private key, OTP seed or API secret in hex, so those secrets still
+  reached the log — and, through `SUBSCRIBE:LOG`, any user with an active
+  session. Import requests are now logged as the verb plus a length, and
+  `imk run --agent` command lines (which often carry tokens in their
+  arguments) as the program name plus a length. The default warn level was
+  not affected.
+- Removed the legacy per-user `immurok-daemon.service` from the repository
+  root. Nothing installed it any more, but it still set `RUST_LOG=info`.
+
+### Fixed
+
+- Screen unlock on Cinnamon (Linux Mint): touching an enrolled finger on the
+  lock screen did nothing. `cinnamon-screensaver` never sets logind's
+  `LockedHint`, which is the only thing the daemon reads to know the screen
+  is locked. The session agent now watches `org.cinnamon.ScreenSaver` and
+  mirrors its state into the hint. Other desktops are unaffected: only
+  Cinnamon's own bus name is watched, and GNOME and KDE keep setting the hint
+  themselves.
+- Packaging: on Fedora Atomic desktops (Silverblue, Kinoite, Bazzite and
+  other rpm-ostree systems) a layered install left `immurok-daemon` and the
+  per-user `immurok-session-agent` disabled, so nothing started after the
+  reboot. rpm-ostree runs package scripts offline, where the `systemctl
+  enable` calls were skipped. The package now ships systemd preset files and
+  applies them on a fresh offline install. Installs on a running system
+  (`dnf` / `apt` / `pacman`) are unchanged.
+
+### Docs
+
+- Install line for rpm-ostree systems, a troubleshooting entry for packages
+  layered before this fix, and where to put Bitwarden's polkit action file
+  when `/usr` is read-only.
+
 ## 0.9.4 — 2026-11-12
 
 ### Security

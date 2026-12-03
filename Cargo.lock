@@ -1589,9 +1589,11 @@ dependencies = [
 name = "immurok-session-agent"
 version = "0.9.4"
 dependencies = [
+ "futures-lite",
  "immurok-common",
  "libc",
  "tokio",
+ "zbus",
 ]
 
 [[package]]

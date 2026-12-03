@@ -161,11 +161,28 @@ out=$(IMMUROK_PKG_DRYRUN=1 IMMUROK_PKG_ROOT="$FR" IMMUROK_PKG_FORCE_SYSTEMD=1 IM
 echo "$out" | grep -q 'usermod' && r=present || r=ok
 check "$r" ok "postinstall: no usermod without bluetooth group"
 
-# postinstall 无 systemd（容器）：没有任何 systemctl，但 sysusers/tmpfiles 照跑
+# postinstall 无 systemd（容器 / rpm-ostree 沙箱）全新安装：sysusers/tmpfiles 照跑，
+# systemctl 只许出现 preset —— enable / restart / daemon-reload 在这里要么失败
+# 要么被 rpm-ostree 吞掉。
 NOSYS="$TMP/nosys"; mkdir -p "$NOSYS"
-out=$(IMMUROK_PKG_DRYRUN=1 IMMUROK_PKG_ROOT="$NOSYS" sh "$S/postinstall.sh" 0.9.0-1 2>&1)
-echo "$out" | grep '^RUN:' | grep -q 'systemctl' && r=present || r=ok
-check "$r" ok "postinstall: no systemctl without systemd"
+nosys() { IMMUROK_PKG_DRYRUN=1 IMMUROK_PKG_ROOT="$NOSYS" IMMUROK_PKG_FORCE_SYSTEMD=0 IMMUROK_PKG_FAKE_GUI=0 sh "$@" 2>&1; }
+out=$(nosys "$S/postinstall.sh" 0.9.0-1)
+expected="RUN: systemctl --no-reload preset immurok-daemon.service
+RUN: systemctl --no-reload --global preset immurok-session-agent.service"
+check "$(echo "$out" | grep '^RUN: systemctl')" "$expected" "postinstall offline fresh (arch): preset only"
+out_rpm=$(nosys "$S/postinstall.sh" 1)
+check "$(echo "$out_rpm" | grep '^RUN: systemctl')" "$expected" "postinstall offline fresh (rpm / rpm-ostree): preset only"
+out_deb=$(nosys "$S/postinstall.sh" configure '')
+check "$(echo "$out_deb" | grep '^RUN: systemctl')" "$expected" "postinstall offline fresh (deb): preset only"
+# 离线升级不 preset：用户手动 disable 过的单元不能被升级重新打开
+for args in "2" "configure 0.9.0" "0.9.5-1 0.9.4-1"; do
+    # shellcheck disable=SC2086
+    out_up=$(nosys "$S/postinstall.sh" $args)
+    check "$(echo "$out_up" | grep -c '^RUN: systemctl')" 0 "postinstall offline upgrade ($args): no systemctl"
+done
+# 有 systemd 时不走 preset（enable 那条路径不变）
+echo "$(dry "$S/postinstall.sh" configure '')" | grep -q 'preset' && r=present || r=ok
+check "$r" ok "postinstall with systemd: no preset"
 echo "$out" | grep -q 'systemd-sysusers' && r=ok || r=no
 check "$r" ok "postinstall: sysusers still runs without systemd"
 echo "$out" | grep -q 'immurok-cli pair' && r=ok || r=no
@@ -193,6 +210,15 @@ out=$(dry "$S/preremove.sh" upgrade 0.9.0)
 check "$(echo "$out" | grep -c '^RUN:')" 0 "preremove upgrade: no-op"
 out=$(dry "$S/preremove.sh" 1)
 check "$(echo "$out" | grep -c '^RUN:')" 0 "preremove rpm upgrade: no-op"
+
+# preremove 离线卸载：没有 systemctl，只删 preset 留下的启用链接
+out=$(nosys "$S/preremove.sh" 0)
+echo "$out" | grep '^RUN:' | grep -q 'systemctl' && r=present || r=ok
+check "$r" ok "preremove offline: no systemctl"
+echo "$out" | grep -q "RUN: rm -f $NOSYS/etc/systemd/system/multi-user.target.wants/immurok-daemon.service $NOSYS/etc/systemd/user/default.target.wants/immurok-session-agent.service" && r=ok || r=no
+check "$r" ok "preremove offline: removes preset links"
+out=$(nosys "$S/preremove.sh" 1)
+check "$(echo "$out" | grep -c '^RUN:')" 0 "preremove offline rpm upgrade: no-op"
 
 # postremove：remove 只 reload；purge 还删状态；upgrade 无操作
 out=$(dry "$S/postremove.sh" remove)

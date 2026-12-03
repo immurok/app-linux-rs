@@ -1,0 +1,4 @@
+# systemd preset — 装到 /usr/lib/systemd/system-preset/80-immurok.preset。
+# postinstall 在没有运行中 systemd 的环境（rpm-ostree 沙箱、镜像构建）里靠
+# `systemctl preset` 启用单元；Fedora 的默认策略是 disable *，没有这条就不启用。
+enable immurok-daemon.service

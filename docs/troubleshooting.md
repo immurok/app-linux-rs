@@ -38,6 +38,17 @@ your login password.
 - The "system authentication" option is off inside the app, or the app was
   started before the policy file was installed — restart it
 
+## Fedora Atomic (rpm-ostree): daemon not running after install
+
+Packages up to 0.9.4 did not enable their services when layered with
+`rpm-ostree install`, so nothing started after the reboot. Newer packages
+enable them. If you layered an older one, enable them once by hand:
+
+```bash
+sudo systemctl enable --now immurok-daemon.service
+systemctl --user enable --now immurok-session-agent.service
+```
+
 ## The polkit dialog doesn't appear
 
 Source installs no longer write a polkit override (the daemon's socket lives in
@@ -104,8 +115,22 @@ session bus of its own.
 ### KDE (Fedora KDE / Kubuntu)
 
 - Install `libadwaita` (KDE doesn't pull it in by default), otherwise the dialog won't launch
-- Screen lock listens to the freedesktop `org.freedesktop.ScreenSaver` interface, which KDE is compatible with
+- Screen unlock reads logind's `LockedHint`, which KDE sets itself — same as GNOME
 - Login-screen (greeter) fingerprint is not implemented on any desktop: the module returns `PAM_IGNORE` for graphical login services on purpose, because they have no controlling tty and blocking there would stall password entry. Unlocking a *locked session* works everywhere and does not go through PAM at all — the daemon calls `loginctl unlock-session`.
+
+### Cinnamon (Linux Mint)
+
+`cinnamon-screensaver` does not set logind's `LockedHint`, so the session agent does it:
+it watches `org.cinnamon.ScreenSaver` on the session bus and mirrors the screensaver's
+state into the hint. On 0.9.4 and earlier this is missing, and a touch on the lock
+screen does nothing.
+
+- If a touch does not unlock, check the hint while the screen is locked (from a tty or
+  over ssh): `loginctl show-session "$(loginctl show-user "$USER" -p Display --value)" -p LockedHint`.
+  `no` means the agent is not mirroring — check `systemctl --user status immurok-session-agent`
+  and look for `lock-hint:` lines in `journalctl --user -u immurok-session-agent`.
+- The screensaver reports "active", not "locked". With a lock delay configured, a touch
+  during the delay dismisses the screensaver, as moving the mouse would.
 
 ### Sway / Hyprland and other wlroots compositors
 

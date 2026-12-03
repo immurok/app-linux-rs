@@ -14,10 +14,15 @@
 //!                    SSH_TAKEOVER:ON|OFF            reconcile ~/.ssh/config
 //!   agent  → daemon  UI:CANCEL                      user cancelled/closed it
 //!
+//! Independently of that connection it also mirrors Cinnamon's screensaver
+//! state into logind's `LockedHint` (see `lock_hint.rs`), which is how the
+//! daemon learns the screen is locked on a desktop that does not say so.
+//!
 //! It holds no secrets and makes no authorization decisions — a same-uid
 //! attacker can kill it or fake it, and all that buys them is *no* dialog or a
 //! spurious cancel. Approval still requires a fingerprint on the device.
 
+mod lock_hint;
 mod tty;
 
 use std::path::PathBuf;
@@ -33,6 +38,10 @@ const RECONNECT_MAX: Duration = Duration::from_secs(30);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    // Its own task, with its own retry loop: a missing bus must never take
+    // the dialogs and tty hints down with it.
+    tokio::spawn(lock_hint::monitor());
+
     let mut backoff = RECONNECT_MIN;
     loop {
         match run().await {

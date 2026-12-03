@@ -59,6 +59,24 @@ have_systemd() {
     [ -d "$PKG_ROOT/run/systemd/system" ] && command -v systemctl >/dev/null 2>&1
 }
 
+# 离线安装时启用单元。rpm-ostree（Fedora Silverblue / Kinoite、Bazzite 等）在
+# 沙箱里跑 scriptlet：没有 /run/systemd/system，而且只放行 `systemctl preset`，
+# enable 会被吞掉。所以这里走 preset（Fedora %systemd_post 的做法），由包里的
+# 80-immurok.preset 决定启用。--no-reload：没有 manager 可通知。
+preset_units() {
+    if [ "${IMMUROK_PKG_DRYRUN:-}" != "1" ]; then
+        command -v systemctl >/dev/null 2>&1 || return 0
+    fi
+    run systemctl --no-reload preset immurok-daemon.service
+    run systemctl --no-reload --global preset immurok-session-agent.service
+}
+
+# preset_units 留下的启用链接。离线卸载时没有 systemctl disable 可用，直接删。
+remove_preset_links() {
+    run rm -f "$PKG_ROOT/etc/systemd/system/multi-user.target.wants/immurok-daemon.service" \
+              "$PKG_ROOT/etc/systemd/user/default.target.wants/immurok-session-agent.service"
+}
+
 # best-effort 执行：失败只 warn。postinstall 永远不能非零退出，否则 deb 会把
 # 包留在"半配置"状态。
 run() {

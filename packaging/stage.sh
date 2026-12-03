@@ -31,6 +31,9 @@ install -Dm644 "$SRC/packaging/immurok-daemon.service"        "$ROOT/usr/lib/sys
 install -Dm644 "$SRC/packaging/immurok-session-agent.service" "$ROOT/usr/lib/systemd/user/immurok-session-agent.service"
 install -Dm644 "$SRC/packaging/sysusers.d/immurok.conf"       "$ROOT/usr/lib/sysusers.d/immurok.conf"
 install -Dm644 "$SRC/packaging/tmpfiles.d/immurok.conf"       "$ROOT/usr/lib/tmpfiles.d/immurok.conf"
+# preset：离线安装（rpm-ostree / 镜像构建）靠它启用单元，见 postinstall
+install -Dm644 "$SRC/packaging/preset/80-immurok.system.preset" "$ROOT/usr/lib/systemd/system-preset/80-immurok.preset"
+install -Dm644 "$SRC/packaging/preset/80-immurok.user.preset"   "$ROOT/usr/lib/systemd/user-preset/80-immurok.preset"
 
 # D-Bus / polkit
 install -Dm644 "$SRC/packaging/dbus/immurok.conf"            "$ROOT/usr/share/dbus-1/system.d/immurok.conf"

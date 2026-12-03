@@ -1,0 +1,3 @@
+# systemd user preset — 装到 /usr/lib/systemd/user-preset/80-immurok.preset。
+# 见同目录 80-immurok.system.preset。
+enable immurok-session-agent.service

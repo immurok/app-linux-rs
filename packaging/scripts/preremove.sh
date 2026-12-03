@@ -15,6 +15,8 @@ main() {
         for u in $(logged_in_users); do
             run systemctl --user --machine="$u@" stop immurok-session-agent.service
         done
+    else
+        remove_preset_links
     fi
     return 0
 }

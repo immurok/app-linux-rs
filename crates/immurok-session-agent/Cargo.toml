@@ -12,3 +12,5 @@ path = "src/main.rs"
 immurok-common = { path = "../immurok-common" }
 tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "process", "time"] }
 libc = "0.2"
+zbus = "5"
+futures-lite = "2"

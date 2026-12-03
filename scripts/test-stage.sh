@@ -22,6 +22,7 @@ for f in usr/bin/immurok-daemon usr/bin/immurok-cli usr/bin/imk usr/bin/immurok-
          usr/bin/immurok-auth-dialog usr/bin/immurok-pam-helper usr/bin/ble-notify-helper.py \
          usr/lib/systemd/system/immurok-daemon.service usr/lib/systemd/user/immurok-session-agent.service \
          usr/lib/sysusers.d/immurok.conf usr/lib/tmpfiles.d/immurok.conf \
+         usr/lib/systemd/system-preset/80-immurok.preset usr/lib/systemd/user-preset/80-immurok.preset \
          usr/share/dbus-1/system.d/immurok.conf usr/share/dbus-1/services/com.immurok.Settings.service \
          usr/share/polkit-1/rules.d/49-immurok.rules usr/share/polkit-1/actions/com.immurok.pam-helper.policy \
          usr/share/applications/com.immurok.Settings.desktop etc/xdg/autostart/com.immurok.Settings.desktop \
@@ -52,6 +53,12 @@ check "$r" ok "xdg autostart uses the service variant"
 # 没有 /usr/local
 n=$(grep -rl '/usr/local' "$R/usr/lib/systemd" "$R/usr/share/dbus-1" "$R/usr/share/polkit-1" 2>/dev/null | wc -l)
 check "$n" 0 "no /usr/local in packaged units"
+
+# preset 内容：各启用自己的单元
+grep -qx 'enable immurok-daemon.service' "$R/usr/lib/systemd/system-preset/80-immurok.preset" && r=ok || r=no
+check "$r" ok "system preset enables the daemon"
+grep -qx 'enable immurok-session-agent.service' "$R/usr/lib/systemd/user-preset/80-immurok.preset" && r=ok || r=no
+check "$r" ok "user preset enables the session agent"
 
 # sysusers 行
 grep -q '^u immurok - ' "$R/usr/lib/sysusers.d/immurok.conf" && r=ok || r=no

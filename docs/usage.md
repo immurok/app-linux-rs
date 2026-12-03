@@ -171,6 +171,16 @@ Notes:
   sudo chcon system_u:object_r:usr_t:s0 /usr/share/polkit-1/actions/com.bitwarden.Bitwarden.policy
   ```
 
+  On Fedora Atomic desktops (Silverblue, Kinoite, Bazzite) `/usr` is
+  read-only, so the `install` command above fails. polkit 125 and later also
+  reads actions from `/etc/polkit-1/actions/`, so put the file there instead
+  and skip the `chcon` line:
+
+  ```bash
+  sudo install -D -o root -g root -m 0644 /tmp/com.bitwarden.Bitwarden.policy \
+    /etc/polkit-1/actions/com.bitwarden.Bitwarden.policy
+  ```
+
   The .deb / .rpm / AppImage builds ship the file themselves. KeePassXC's
   Quick Unlock policy is also a manual copy at the moment — see the
   KeePassXC release notes for your version.

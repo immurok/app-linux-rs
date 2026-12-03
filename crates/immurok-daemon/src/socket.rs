@@ -276,6 +276,41 @@ fn split_request_chunk(chunk: &[u8]) -> Result<String, RequestError> {
     }
 }
 
+/// The request line as it may appear in the log.
+///
+/// The log is not private: `SUBSCRIBE:LOG` streams it to any user with an
+/// active session. So the secret-carrying requests are cut down to their
+/// verb — `KEY:*IMPORT:<hex>` holds an SSH private key, a TOTP seed or an API
+/// secret, and an `AGENT_APPROVE` command line routinely carries tokens in
+/// its arguments.
+fn loggable_request(line: &str) -> String {
+    if let Some(rest) = line.strip_prefix("KEY:") {
+        if let Some((sub, arg)) = rest.split_once(':') {
+            if sub.ends_with("IMPORT") {
+                return format!("KEY:{}:<{} chars redacted>", sub, arg.len());
+            }
+        }
+    }
+    if let Some(cmd) = line.strip_prefix("AGENT_APPROVE:") {
+        return format!("AGENT_APPROVE:{}", loggable_command(cmd));
+    }
+    line.to_string()
+}
+
+/// An agent command reduced to its program name and length, e.g.
+/// `curl … (57 chars)`. Leading `VAR=value` assignments are skipped (their
+/// values are exactly what must not be logged) and a path keeps only its
+/// basename.
+fn loggable_command(cmd: &str) -> String {
+    let prog = cmd
+        .split_whitespace()
+        .find(|t| !t.contains('='))
+        .map(|t| t.rsplit('/').next().unwrap_or(t))
+        .unwrap_or("");
+    let prog: String = prog.chars().take(64).collect();
+    format!("{} … ({} chars)", prog, cmd.chars().count())
+}
+
 /// Handle a single client connection.
 async fn handle_client(
     mut stream: UnixStream,
@@ -312,7 +347,7 @@ async fn handle_client(
         }
     };
     let line = line.as_str();
-    info!("Socket request: {}", line);
+    info!("Socket request: {}", loggable_request(line));
 
     // Authorize per command, not per connection: the socket is machine-wide,
     // so a plain STATUS and a KEY:WRITE arriving on it are very different
@@ -605,7 +640,7 @@ async fn handle_auth(
     if let Some(ref cmd) = agent_context {
         info!(
             "AUTH request: user={}, service={} (agent context: {})",
-            user, service, cmd
+            user, service, loggable_command(cmd)
         );
     } else {
         info!("AUTH request: user={}, service={}", user, service);
@@ -1325,7 +1360,7 @@ async fn handle_agent_approve(
     cmd: &str,
     stream: &mut UnixStream,
 ) -> Response {
-    info!("AGENT_APPROVE for command: {}", cmd);
+    info!("AGENT_APPROVE for command: {}", loggable_command(cmd));
 
     // Register the caller so a later raw AUTH from one of its children can be
     // labelled as agent-driven in the log (see classify_agent_claim). The pid
@@ -2088,6 +2123,32 @@ async fn handle_key_import_inner(
 #[cfg(test)]
 mod request_line_tests {
     use super::*;
+
+    #[test]
+    fn imported_secrets_never_reach_the_log() {
+        let secret = "deadbeef".repeat(28);
+        for sub in ["IMPORT", "OTP_IMPORT", "API_IMPORT"] {
+            let logged = loggable_request(&format!("KEY:{sub}:{secret}"));
+            assert_eq!(logged, format!("KEY:{sub}:<224 chars redacted>"));
+            assert!(!logged.contains("deadbeef"));
+        }
+    }
+
+    #[test]
+    fn agent_command_is_logged_as_program_name_only() {
+        let logged = loggable_request(
+            "AGENT_APPROVE:TOKEN=s3cret /usr/bin/curl -H 'Authorization: Bearer abc' x",
+        );
+        assert!(logged.starts_with("AGENT_APPROVE:curl … ("), "{logged}");
+        assert!(!logged.contains("s3cret") && !logged.contains("abc"), "{logged}");
+    }
+
+    #[test]
+    fn harmless_requests_are_logged_verbatim() {
+        for line in ["STATUS", "AUTH:alice:sudo", "KEY:DELETE:ssh:0", "GET:api:github"] {
+            assert_eq!(loggable_request(line), line);
+        }
+    }
 
     #[test]
     fn request_longer_than_512_bytes_is_kept_whole() {
