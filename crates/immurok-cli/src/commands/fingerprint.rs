@@ -102,9 +102,12 @@ pub fn run_enroll(slot: u8) {
         "Enrolling fingerprint slot {} (adjust finger position as prompted)",
         slot
     );
-    println!("  Next: {}", step_hint(1));
+    println!(
+        "  Next: {}",
+        step_hint(1, immurok_common::protocol::ENROLL_CAPTURES_DEFAULT)
+    );
 
-    // Poll for enrollment progress (6 captures × 30s max each = 180s)
+    // Poll for enrollment progress (each capture has its own 20s firmware timeout)
     let max_polls = 2400; // ~360 seconds at 150ms intervals
     let mut last_event = 255u8;
     let mut last_current = 255u8;
@@ -133,7 +136,10 @@ pub fn run_enroll(slot: u8) {
             Err(_) => continue,
         };
         let current: u8 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let total: u8 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(6);
+        let total: u8 = parts
+            .get(3)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(immurok_common::protocol::ENROLL_CAPTURES_DEFAULT);
 
         if event == last_event && current == last_current {
             continue;
@@ -151,7 +157,7 @@ pub fn run_enroll(slot: u8) {
         match event {
             0x00 => println!(
                 "  Press the sensor — next: {}",
-                step_hint(next_step)
+                step_hint(next_step, total)
             ),
             0x01 => {
                 if current < total {
@@ -159,7 +165,7 @@ pub fn run_enroll(slot: u8) {
                         "  Captured [{}/{}] — lift your finger. Next: {}",
                         current,
                         total,
-                        step_hint(next_step)
+                        step_hint(next_step, total)
                     );
                 } else {
                     println!("  Captured [{}/{}]", current, total);

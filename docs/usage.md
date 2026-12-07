@@ -25,7 +25,7 @@ menu (or `immurok-gui --setup`) brings it back.
 The **Fingerprints** page mirrors the macOS app: one card per enrolled
 finger (click the name to rename it — names are stored locally in
 `~/.config/immurok/gui.json`, the device only knows slot numbers), "+" to
-enroll with the six-step guide, a hover-revealed delete button, "Test
+enroll with the step-by-step position guide, a hover-revealed delete button, "Test
 Fingerprint", and — on firmware with two-host support — "Add switch
 fingerprint" for the finger that only switches between your two computers.
 The **Two Hosts** group on the Device page shows both host slots, marks this
@@ -84,7 +84,7 @@ In the TUI just press `e` — it enrolls into the lowest empty slot. Or via CLI:
 
 ```bash
 immurok-cli fp enroll 0        # slot 0
-# Touch the sensor 6 times, following the position hints
+# Touch the sensor 9 times (6 on older firmware), following the position hints
 # (if a fingerprint is already enrolled, verify with it first to authorize)
 immurok-cli fp list            # view enrolled slots
 ```

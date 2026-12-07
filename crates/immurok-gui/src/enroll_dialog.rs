@@ -94,10 +94,10 @@ impl Guide {
     }
 
     fn set_step(&self, next_step: u8, captured: u8, total: u8) {
-        self.step_title.set_text(step_hint(next_step));
-        let a = step_arrow(next_step);
+        self.step_title.set_text(step_hint(next_step, total));
+        let a = step_arrow(next_step, total);
         self.arrow.set_text(a);
-        self.arrow.set_visible((2..=5).contains(&next_step));
+        self.arrow.set_visible(a != "·");
         let total = total.max(1);
         self.progress.set_fraction(captured as f64 / total as f64);
         self.progress.set_text(Some(&format!("Captured ({captured}/{total})")));
@@ -264,7 +264,7 @@ pub async fn run(parent: &impl IsA<gtk::Window>, slot: u8) -> EnrollOutcome {
             EnrollProgress::Started => {
                 ring.stop();
                 stack.set_visible_child_name("guide");
-                guide.set_step(1, 0, 6);
+                guide.set_step(1, 0, immurok_common::protocol::ENROLL_CAPTURES_DEFAULT);
                 guide.subtext.set_text("Place your finger on the sensor...");
             }
             EnrollProgress::Step { next_step, captured, total } => {

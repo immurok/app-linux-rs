@@ -870,7 +870,10 @@ async fn handle_fp_enroll(coord: &Arc<Coordinator>, slot: u8, stream: &mut UnixS
     // otherwise the firmware sits on s_pending_cmd=ENROLL_START until the
     // 25s timeout and any stray FP match in that window triggers an
     // unintended enrollment.
-    let gated_fut = coord.ble_send_fp_gated(protocol::CMD_ENROLL_START, vec![slot]);
+    let gated_fut = coord.ble_send_fp_gated(
+        protocol::CMD_ENROLL_START,
+        vec![slot, protocol::ENROLL_CAPTURES_EXTENDED],
+    );
     let mut disconnect_buf = [0u8; 1];
     let result = tokio::select! {
         r = gated_fut => r,

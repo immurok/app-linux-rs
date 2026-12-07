@@ -136,6 +136,16 @@ pub const ENROLL_COMPLETE: u8 = 0x04;
 pub const ENROLL_OVERLAP: u8 = 0x06;
 pub const ENROLL_FAILED: u8 = 0xFF;
 
+/// Captures the firmware takes when ENROLL_START carries no count (and the
+/// only count firmware older than the immurok/firmware issue #2 change knows).
+pub const ENROLL_CAPTURES_DEFAULT: u8 = 6;
+/// Captures requested in ENROLL_START's optional second payload byte
+/// (`[slot, captures]`, firmware accepts 6..=12). Nine adds the finger edges
+/// and the tip to the default sequence; see `enroll_hint`. Firmware without
+/// the change ignores the byte and takes 6, and every status frame carries
+/// the real total, so the hints follow whatever the device actually does.
+pub const ENROLL_CAPTURES_EXTENDED: u8 = 9;
+
 // Packet format
 pub const MAX_PACKET_SIZE: usize = 64;
 pub const MAX_PAYLOAD_SIZE: usize = 62;
