@@ -1333,7 +1333,7 @@ impl App {
         self.enroll_gate = self.fp_bitmap != 0;
         self.enroll_slot = slot;
         self.enroll_current = 0;
-        self.enroll_total = 6;
+        self.enroll_total = immurok_common::protocol::ENROLL_CAPTURES_DEFAULT;
         if self.enroll_gate {
             self.set_msg(
                 &format!(
@@ -1363,7 +1363,7 @@ impl App {
                     MessageStyle::Yellow,
                 ));
 
-                // Poll FP:STATUS for enrollment progress (6 captures × 30s = 180s max)
+                // Poll FP:STATUS for enrollment progress
                 let mut last_event = 255u8;
                 let mut last_current = 255u8;
                 let mut bitmap_polls = 0u32;

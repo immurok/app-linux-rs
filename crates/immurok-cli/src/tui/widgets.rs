@@ -439,10 +439,10 @@ fn draw_fingerprints(f: &mut Frame, app: &App, area: Rect) {
         let step = app.enroll_current.saturating_add(1).min(total);
         let hint = Paragraph::new(Line::from(vec![
             Span::styled(
-                format!("  {} ", step_arrow(step)),
+                format!("  {} ", step_arrow(step, total)),
                 Style::default().fg(WARN).add_modifier(Modifier::BOLD),
             ),
-            Span::raw(step_hint(step)),
+            Span::raw(step_hint(step, total)),
         ]));
         f.render_widget(hint, rows[1]);
 
