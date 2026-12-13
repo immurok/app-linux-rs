@@ -1,6 +1,8 @@
 //! Fingerprints page (spec §8): one card per enrolled slot with a local,
 //! editable name; "+" to enroll; slot 5 is the fixed "Switch Host" finger.
-//! Delete / Test go through the device's fingerprint gate.
+//! Delete goes through the device's fingerprint gate. Test opens the
+//! Fingerprint Test window (`fp_diag_dialog`) on firmware 1.9.5+, and falls
+//! back to a single gated touch on older firmware.
 //!
 //! Connection state is polled here (every 2 s while the page is showing)
 //! independently of the Dashboard, so the page reloads when the device
@@ -21,6 +23,7 @@ use immurok_client::status::query_status;
 
 use crate::enroll_dialog::{self, EnrollOutcome};
 use crate::errors::friendly;
+use crate::fp_diag_dialog;
 use crate::gate_dialog;
 use crate::settings_store;
 
@@ -71,7 +74,7 @@ impl FingerprintsPage {
 
         let header_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let add_switch = gtk::Button::builder().label("Add switch fingerprint").valign(gtk::Align::Center).visible(false).build();
-        let test_button = gtk::Button::builder().label("Test").valign(gtk::Align::Center).tooltip_text("Verify with an enrolled finger").build();
+        let test_button = gtk::Button::builder().label("Test").valign(gtk::Align::Center).tooltip_text("Check how well your fingerprints are recognized").build();
         let refresh_button = gtk::Button::builder().icon_name("view-refresh-symbolic").valign(gtk::Align::Center).tooltip_text("Refresh").build();
         refresh_button.add_css_class("flat");
         header_actions.append(&add_switch);
@@ -503,6 +506,15 @@ impl FingerprintsPage {
         glib::spawn_future_local(async move {
             let Some(win) = this.window() else { return };
             this.set_busy(true);
+            // Firmware 1.9.5+ reports how each touch ended; show the full
+            // test window. Older firmware only has the one-touch check.
+            let firmware = run_blocking(query_status).await.and_then(|r| r.ok()).map(|s| s.fw_version).unwrap_or_default();
+            if fp_diag_dialog::supported(&firmware) {
+                let names = settings_store::load();
+                fp_diag_dialog::run(&win, &firmware, move |slot| names.fingerprint_name(slot)).await;
+                this.set_busy(false);
+                return;
+            }
             let r = gate_dialog::run(&win, "Test Fingerprint", "Touch the sensor with an enrolled finger", fp_verify).await;
             this.set_busy(false);
             match r {

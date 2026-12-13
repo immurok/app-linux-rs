@@ -1,6 +1,7 @@
-//! Firmware group on the Device page (spec §6): check the update server, show
-//! the plan, run the OTA update with merged progress. Same state machine as
-//! the TUI's Firmware tab. `execute` cannot be cancelled, so while it runs
+//! Firmware group on the Device page (spec §6). Updates are manual only:
+//! "Check for Updates" asks the update server and offers the plan, "From
+//! File…" pushes a local .imfw; both run the OTA update with merged
+//! progress. Same state machine as the TUI's Firmware tab. `execute` cannot be cancelled, so while it runs
 //! the main window refuses to close (`FW_UPDATING`).
 
 use std::cell::{Cell, RefCell};
@@ -13,6 +14,7 @@ use gtk4 as gtk;
 use libadwaita as adw;
 
 use immurok_client::fwupdate::error::FwUpdateError;
+use immurok_client::fwupdate::local::{execute_local, load_local, LocalPackage};
 use immurok_client::fwupdate::store::FwStore;
 use immurok_client::fwupdate::{
     execute, prepare, query_device_status, stage_label, PreparedUpdate, ProgressEvent, MANDATORY_MIN_VERSION,
@@ -21,7 +23,7 @@ use immurok_common::fwupdate::version::{normalize_semver, FirmwareVersion};
 
 use crate::errors::fw_friendly;
 
-use super::run_blocking;
+use super::{confirm, run_blocking};
 
 /// True while `execute` is running on the worker thread. The main window and
 /// the `quit` action consult it to refuse closing mid-update.
@@ -115,7 +117,10 @@ fn plan_label(hops: usize, resumed: bool, bridge: Option<(&str, &str)>) -> Strin
 // ── page ──
 
 enum FwState {
-    Idle,
+    /// Nothing checked yet in this session. There is no automatic update
+    /// check: the server is contacted only from the "Check for Updates"
+    /// button.
+    NotChecked,
     Checking,
     UpToDate,
     Ready(PreparedUpdate),
@@ -129,6 +134,24 @@ enum Msg {
     Done(Result<String, String>),
 }
 
+/// Confirmation text for a local package (macOS uploadLocalPackage parity).
+fn local_confirm_text(current: Option<&str>, pkg: &LocalPackage) -> (String, String) {
+    let title = match &pkg.version_hint {
+        Some(v) => format!("Install firmware {v}?"),
+        None => "Install this firmware file?".to_string(),
+    };
+    let body = format!(
+        "Device: {}\nFile: {}\nTarget: {}\nSize: {}\n\n\
+         The device restarts when the update finishes. Keep it powered on and nearby; \
+         fingerprint unlock is unavailable until it reconnects.",
+        current.unwrap_or("-"),
+        pkg.file_name,
+        pkg.version_hint.as_deref().unwrap_or("unknown (not in the file name)"),
+        glib::format_size(pkg.size() as u64),
+    );
+    (title, body)
+}
+
 pub struct FirmwarePage {
     root: adw::PreferencesGroup,
     device_row: adw::ActionRow,
@@ -137,8 +160,12 @@ pub struct FirmwarePage {
     warning: gtk::Label,
     update_btn: gtk::Button,
     check_btn: gtk::Button,
+    file_btn: gtk::Button,
     toasts: adw::ToastOverlay,
     state: RefCell<FwState>,
+    /// Last device version read from the daemon (normalized), for the
+    /// local-file confirmation dialog.
+    device_version: RefCell<Option<String>>,
     /// Latest known device version predates `MANDATORY_MIN_VERSION` (old
     /// signing era) — drives the `error` css class + title prefix in `render`.
     outdated: Cell<bool>,
@@ -147,9 +174,22 @@ pub struct FirmwarePage {
 impl FirmwarePage {
     pub fn new(toasts: &adw::ToastOverlay) -> Rc<Self> {
         let root = adw::PreferencesGroup::builder().title("Firmware").build();
-        let check_btn = gtk::Button::builder().icon_name("view-refresh-symbolic").valign(gtk::Align::Center).tooltip_text("Check again").build();
+        let file_btn = gtk::Button::builder()
+            .label("From File…")
+            .valign(gtk::Align::Center)
+            .tooltip_text("Install a .imfw firmware file from this computer")
+            .build();
+        file_btn.add_css_class("flat");
+        let check_btn = gtk::Button::builder()
+            .label("Check for Updates")
+            .valign(gtk::Align::Center)
+            .tooltip_text("Ask the update server for the latest firmware")
+            .build();
         check_btn.add_css_class("flat");
-        root.set_header_suffix(Some(&check_btn));
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        header.append(&file_btn);
+        header.append(&check_btn);
+        root.set_header_suffix(Some(&header));
 
         let device_row = adw::ActionRow::builder().title("Version").subtitle("-").build();
         let update_btn = gtk::Button::builder().label("Update").valign(gtk::Align::Center).visible(false).build();
@@ -157,7 +197,7 @@ impl FirmwarePage {
         device_row.add_suffix(&update_btn);
         root.add(&device_row);
 
-        let status_row = adw::ActionRow::builder().title("Checking for updates…").build();
+        let status_row = adw::ActionRow::builder().title("Not checked").build();
         root.add(&status_row);
 
         let progress = gtk::ProgressBar::builder().visible(false).show_text(true).margin_top(6).build();
@@ -174,8 +214,10 @@ impl FirmwarePage {
             warning,
             update_btn,
             check_btn,
+            file_btn,
             toasts: toasts.clone(),
-            state: RefCell::new(FwState::Idle),
+            state: RefCell::new(FwState::NotChecked),
+            device_version: RefCell::new(None),
             outdated: Cell::new(false),
         });
         this.render();
@@ -183,7 +225,7 @@ impl FirmwarePage {
         let weak = Rc::downgrade(&this);
         this.check_btn.connect_clicked(move |_| {
             if let Some(p) = weak.upgrade() {
-                p.check(true);
+                p.check();
             }
         });
         let weak = Rc::downgrade(&this);
@@ -193,15 +235,19 @@ impl FirmwarePage {
             }
         });
         let weak = Rc::downgrade(&this);
-        // Spec §6.3: every time the page is entered with a settled state a
-        // fresh check runs, so a stale "could not reach the update server"
-        // never survives coming back to the page. `check()` itself refuses
-        // while Checking / Updating, so no in-flight work is disturbed; this
-        // one honours the 24h throttle (unlike the header refresh button).
+        this.file_btn.connect_clicked(move |_| {
+            if let Some(p) = weak.upgrade() {
+                p.pick_file();
+            }
+        });
+        // Entering the page only re-reads the device version from the
+        // daemon (local, no network) so the Version row and the old-signing
+        // warning are current. No update check runs here.
+        let weak = Rc::downgrade(&this);
         this.root.connect_map(move |_| {
             if let Some(p) = weak.upgrade() {
-                if matches!(*p.state.borrow(), FwState::Idle | FwState::Success(_) | FwState::Failed(_)) {
-                    p.check(false);
+                if !matches!(*p.state.borrow(), FwState::Checking | FwState::Updating) {
+                    p.refresh_device();
                 }
             }
         });
@@ -219,8 +265,9 @@ impl FirmwarePage {
 
     fn render(&self) {
         let st = self.state.borrow();
-        let (title, notes, can_update, can_check, updating) = match &*st {
-            FwState::Idle | FwState::Checking => ("Checking for updates…".to_string(), None, false, false, false),
+        let (title, notes, can_update, idle, updating) = match &*st {
+            FwState::NotChecked => ("Not checked".to_string(), None, false, true, false),
+            FwState::Checking => ("Checking for updates…".to_string(), None, false, false, false),
             FwState::UpToDate => ("Up to date".to_string(), None, false, true, false),
             FwState::Ready(p) => {
                 let bridge = p.hops.first().zip(p.hops.last()).map(|(a, b)| (a.version.as_str(), b.version.as_str()));
@@ -228,7 +275,7 @@ impl FirmwarePage {
             }
             FwState::Updating => ("Updating…".to_string(), None, false, false, true),
             FwState::Success(v) => (format!("Update complete — device is now on {v}."), None, false, true, false),
-            FwState::Failed(e) => (format!("Could not check: {e}"), None, false, true, false),
+            FwState::Failed(e) => (e.clone(), None, false, true, false),
         };
         if self.outdated.get() {
             self.status_row.add_css_class("error");
@@ -249,14 +296,35 @@ impl FirmwarePage {
         self.progress.set_visible(updating);
         self.warning.set_visible(updating);
         self.update_btn.set_visible(can_update);
-        self.check_btn.set_sensitive(can_check);
-        self.check_btn.set_tooltip_text(Some(if matches!(&*st, FwState::Failed(_)) { "Retry check" } else { "Check again" }));
+        self.check_btn.set_sensitive(idle);
+        self.file_btn.set_sensitive(idle);
     }
 
-    /// `force` bypasses the store's 24h manifest-check throttle (the header
-    /// refresh button); the page-entry auto-check passes `false` so opening
-    /// the window repeatedly does not hit the network every time.
-    pub fn check(self: &Rc<Self>, force: bool) {
+    fn set_device(&self, version: Option<&str>) {
+        let norm = version.map(normalize_semver);
+        self.device_row.set_subtitle(&glib::markup_escape_text(norm.as_deref().unwrap_or("-")));
+        self.outdated.set(version.is_some_and(is_outdated));
+        *self.device_version.borrow_mut() = norm;
+        self.render();
+    }
+
+    /// Read the device version from the daemon (no network).
+    fn refresh_device(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let st = run_blocking(query_device_status).await.and_then(|r| r.ok());
+            let Some(this) = weak.upgrade() else { return };
+            // A check/update started meanwhile owns the rows.
+            if matches!(*this.state.borrow(), FwState::Checking | FwState::Updating) {
+                return;
+            }
+            this.set_device(st.as_ref().filter(|s| s.connected).map(|s| s.version.as_str()));
+        });
+    }
+
+    /// Manual check (the only way the update server is contacted). Always
+    /// fetches a fresh manifest — no 24h cache on an explicit request.
+    pub fn check(self: &Rc<Self>) {
         if matches!(*self.state.borrow(), FwState::Checking | FwState::Updating) {
             return;
         }
@@ -266,33 +334,21 @@ impl FirmwarePage {
             let r = run_blocking(move || {
                 let st = query_device_status().ok();
                 let store = FwStore::open_default()?;
-                let prep = prepare(&store, force)?;
+                let prep = prepare(&store, true)?;
                 Ok::<_, FwUpdateError>((st, prep))
             })
             .await;
             let Some(this) = weak.upgrade() else { return };
             match r {
                 Some(Ok((st, prep))) => {
-                    let dev = st.as_ref().filter(|s| s.connected).map(|s| s.version.clone()).unwrap_or_else(|| "-".into());
-                    this.device_row.set_subtitle(&glib::markup_escape_text(&dev));
-                    let outdated = st.as_ref().filter(|s| s.connected).is_some_and(|s| is_outdated(&s.version));
-                    this.outdated.set(outdated);
+                    this.set_device(st.as_ref().filter(|s| s.connected).map(|s| s.version.as_str()));
                     match prep {
                         Some(p) => this.set_state(FwState::Ready(p)),
                         None => this.set_state(FwState::UpToDate),
                     }
                 }
-                // Spec §6.2: both versions are unknown when the check failed.
-                Some(Err(e)) => {
-                    this.device_row.set_subtitle("-");
-                    this.outdated.set(false);
-                    this.set_state(FwState::Failed(fw_friendly(&e)));
-                }
-                None => {
-                    this.device_row.set_subtitle("-");
-                    this.outdated.set(false);
-                    this.set_state(FwState::Failed("Check failed".into()));
-                }
+                Some(Err(e)) => this.set_state(FwState::Failed(format!("Could not check: {}", fw_friendly(&e)))),
+                None => this.set_state(FwState::Failed("Could not check: check failed".into())),
             }
         });
     }
@@ -302,6 +358,67 @@ impl FirmwarePage {
             FwState::Ready(p) => p.clone(),
             _ => return,
         };
+        self.run_job(move |progress| {
+            let target = prep.target_version.clone();
+            FwStore::open_default()
+                .and_then(|store| execute(&store, &prep, progress))
+                .map(|_| target)
+                .map_err(|e| fw_friendly(&e))
+        });
+    }
+
+    /// "From File…": pick a .imfw, validate it, confirm, then push.
+    fn pick_file(self: &Rc<Self>) {
+        let Some(parent) = self.root.root().and_downcast::<gtk::Window>() else { return };
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let chooser = gtk::FileChooserNative::new(
+                Some("Choose a firmware file"),
+                Some(&parent),
+                gtk::FileChooserAction::Open,
+                Some("Open"),
+                Some("Cancel"),
+            );
+            chooser.set_modal(true);
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("immurok firmware (*.imfw)"));
+            filter.add_pattern("*.imfw");
+            chooser.add_filter(&filter);
+            if chooser.run_future().await != gtk::ResponseType::Accept {
+                return;
+            }
+            let Some(path) = chooser.file().and_then(|f| f.path()) else { return };
+
+            let loaded = run_blocking(move || load_local(&path)).await;
+            let Some(this) = weak.upgrade() else { return };
+            let pkg = match loaded {
+                Some(Ok(p)) => p,
+                Some(Err(e)) => {
+                    this.toasts.add_toast(adw::Toast::new(&fw_friendly(&e)));
+                    return;
+                }
+                None => return,
+            };
+            let current = this.device_version.borrow().clone();
+            let (title, body) = local_confirm_text(current.as_deref(), &pkg);
+            if !confirm(&parent, &title, &body, "Install").await {
+                return;
+            }
+            // State may have changed while the dialog was open.
+            if matches!(*this.state.borrow(), FwState::Checking | FwState::Updating) {
+                return;
+            }
+            let data = pkg.data;
+            this.run_job(move |progress| execute_local(&data, progress).map_err(|e| fw_friendly(&e)));
+        });
+    }
+
+    /// Run an update job on a worker thread with merged progress. Jobs
+    /// cannot be cancelled, so the window refuses to close meanwhile.
+    fn run_job<F>(self: &Rc<Self>, job: F)
+    where
+        F: FnOnce(&mut dyn FnMut(ProgressEvent)) -> Result<String, String> + Send + 'static,
+    {
         FW_UPDATING.store(true, Ordering::Relaxed);
         self.set_state(FwState::Updating);
         self.status_row.set_title(&glib::markup_escape_text("Starting…"));
@@ -310,18 +427,12 @@ impl FirmwarePage {
 
         let (tx, rx) = async_channel::unbounded::<Msg>();
         std::thread::spawn(move || {
-            let target = prep.target_version.clone();
-            let result = FwStore::open_default()
-                .and_then(|store| {
-                    let mut merger = ProgressMerger::new();
-                    let tx_p = tx.clone();
-                    let mut progress = |ev: ProgressEvent| {
-                        let _ = tx_p.send_blocking(Msg::Progress(merger.merge(&ev)));
-                    };
-                    execute(&store, &prep, &mut progress)
-                })
-                .map(|_| target)
-                .map_err(|e| fw_friendly(&e));
+            let mut merger = ProgressMerger::new();
+            let tx_p = tx.clone();
+            let mut progress = |ev: ProgressEvent| {
+                let _ = tx_p.send_blocking(Msg::Progress(merger.merge(&ev)));
+            };
+            let result = job(&mut progress);
             let _ = tx.send_blocking(Msg::Done(result));
         });
 
@@ -340,12 +451,11 @@ impl FirmwarePage {
                         FW_UPDATING.store(false, Ordering::Relaxed);
                         match result {
                             Ok(v) => {
-                                this.device_row.set_subtitle(&glib::markup_escape_text(&v));
-                                this.outdated.set(is_outdated(&v));
+                                this.set_device(Some(&v));
                                 this.toasts.add_toast(adw::Toast::new("Firmware updated"));
-                                this.set_state(FwState::Success(v));
+                                this.set_state(FwState::Success(normalize_semver(&v)));
                             }
-                            Err(e) => this.set_state(FwState::Failed(e)),
+                            Err(e) => this.set_state(FwState::Failed(format!("Update failed: {e}"))),
                         }
                         break;
                     }
@@ -414,5 +524,18 @@ mod tests {
         assert!(!is_outdated("1.8.2.7"));
         // Unparsable version never claims "outdated".
         assert!(!is_outdated("garbage"));
+    }
+
+    #[test]
+    fn local_confirm_text_with_and_without_version() {
+        let pkg = LocalPackage { data: vec![0; 2048], file_name: "fw-1.9.6.e9c2-r.imfw".into(), version_hint: Some("1.9.6".into()) };
+        let (t, b) = local_confirm_text(Some("1.9.5"), &pkg);
+        assert_eq!(t, "Install firmware 1.9.6?");
+        assert!(b.starts_with("Device: 1.9.5\nFile: fw-1.9.6.e9c2-r.imfw\nTarget: 1.9.6\n"));
+        let pkg = LocalPackage { version_hint: None, file_name: "immurok_CH592F.imfw".into(), ..pkg };
+        let (t, b) = local_confirm_text(None, &pkg);
+        assert_eq!(t, "Install this firmware file?");
+        assert!(b.contains("Device: -\n"));
+        assert!(b.contains("Target: unknown (not in the file name)"));
     }
 }

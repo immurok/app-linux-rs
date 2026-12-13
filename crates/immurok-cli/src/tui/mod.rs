@@ -29,7 +29,6 @@ pub fn run() -> io::Result<()> {
     // staring at a black terminal for as long as the device takes to answer.
     terminal.draw(|f| widgets::draw(f, &app))?;
     app.refresh();
-    app.spawn_fw_silent_check();
 
     let tick_rate = Duration::from_millis(200);
     let poll_interval = Duration::from_secs(2);

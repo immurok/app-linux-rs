@@ -85,8 +85,9 @@ fn main() {
         },
 
         Commands::Fw(fw) => match fw {
-            FwCommands::Check { force } => commands::fw::run_check(force),
+            FwCommands::Check { force: _ } => commands::fw::run_check(),
             FwCommands::Update { yes } => commands::fw::run_update(yes),
+            FwCommands::Flash { file, yes } => commands::fw::run_flash(&file, yes),
             FwCommands::Status => commands::fw::run_status(),
         },
 

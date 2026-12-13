@@ -44,9 +44,12 @@ renegotiated.
 
 The **PAM** page shows whether the immurok line is installed for sudo,
 polkit and the login screen, with Install / Remove / Repair buttons (polkit
-asks for your password). The **Firmware** page checks immurok.com for a
-newer firmware and runs the OTA update with a progress bar — the window
-refuses to close while an update is running. The **Logs** page tails the
+asks for your password). The **Firmware** group on the Device page shows
+the device's firmware version. **Check for Updates** asks immurok.com for a
+newer release and offers **Update**; **From File…** installs a local `.imfw`
+package after showing its details. Nothing is checked automatically. Both run
+the OTA update with a progress bar, and the window refuses to close while an
+update is running. The **Logs** page tails the
 daemon log live with error / warning colouring; scroll up to pause.
 
 ### The TUI
@@ -105,12 +108,14 @@ immurok-cli settings               # view all settings
 
 ### Firmware updates
 
-Check and install official firmware from immurok.com:
+Firmware updates are manual: nothing contacts the update server until you
+ask.
 
 ```bash
 immurok-cli fw check            # compare device firmware with the latest release
 immurok-cli fw update           # download, verify and install (asks for confirmation)
 immurok-cli fw update -y        # non-interactive
+immurok-cli fw flash fw-1.9.6.e9c2-r.imfw   # install a local package (asks for confirmation)
 immurok-cli fw status           # last check result + interrupted-update resume state
 ```
 
@@ -119,9 +124,13 @@ Notes:
 - Devices below 1.6.0 (old signing era) upgrade in two hops via a bridge
   package — handled automatically, including resume after an interruption.
 - Requires ≥30% battery. Downloads are cached under `~/.immurok/fwupdate/`.
-- The TUI (tab 5, or press `U` on the Dashboard) offers the same flow with
-  a progress bar. `immurok-cli ota <file.imfw>` remains available for
-  manually built packages.
+- `fw flash` reads the target version from the file name only as a hint;
+  the device checks the signature and refuses downgrades, and the command
+  reports the version the device comes back with.
+- The TUI (tab 5, or press `U` on the Dashboard) offers the online check and
+  update with a progress bar; press `r` there to check. `immurok-cli ota
+  <file.imfw>` remains available as the low-level push for development
+  builds.
 
 ### Daemon management
 

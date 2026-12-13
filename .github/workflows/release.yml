@@ -151,6 +151,9 @@ jobs:
         with:
           name: v${{ needs.preflight.outputs.version }}
           body_path: notes.md
+          # A semver pre-release (0.9.5-beta) must not become the repo's
+          # "Latest" release.
+          prerelease: ${{ contains(needs.preflight.outputs.version, '-') }}
           files: |
             dist/*.deb
             dist/*.rpm

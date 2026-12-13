@@ -119,7 +119,10 @@ async fn handle(line: &str, dialog: &mut Option<Child>, hints: &mut tty::HintRen
             eprintln!("immurok-session-agent: ssh_takeover reconcile failed: {e}");
         }
     } else if !line.is_empty() {
-        eprintln!("immurok-session-agent: unknown line: {line}");
+        eprintln!(
+            "immurok-session-agent: unknown line: {}",
+            immurok_common::redact::unknown_line(line)
+        );
     }
 }
 

@@ -210,6 +210,117 @@ pub fn convert_endianness_64(le_data: &[u8]) -> Vec<u8> {
     be
 }
 
+
+// ── Entry parsing (shared by the full read and the incremental update) ──
+
+fn cstr(field: &[u8]) -> String {
+    let bytes: Vec<u8> = field.iter().copied().take_while(|&b| b != 0).collect();
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
+/// SSH entry from either a KEY_READ result or a KEY:IMPORT payload — both
+/// start with name[16] + pubkey_LE[64]. `None` if too short.
+pub fn parse_ssh_entry(index: u8, data: &[u8]) -> Option<SshKeyCacheEntry> {
+    if data.len() < 80 {
+        return None;
+    }
+    let pubkey_be = convert_endianness_64(&data[16..80]);
+    let blob = build_ssh_public_key_blob(&pubkey_be)?;
+    let fingerprint = compute_fingerprint(&blob);
+    Some(SshKeyCacheEntry { index, name: cstr(&data[0..16]), public_key_blob: blob, fingerprint })
+}
+
+/// OTP / API name entry from either a KEY_READ result or an import payload
+/// (otp_entry_t = name[30] + service[30] + …, api_entry_t = name[32] + …).
+pub fn parse_name_entry(index: u8, category: u8, data: &[u8]) -> Option<KeyNameEntry> {
+    let (cat_str, name_len) = match category {
+        protocol::KEY_CAT_OTP => ("otp", protocol::NAME_LEN_OTP),
+        protocol::KEY_CAT_API => ("api", protocol::NAME_LEN_API),
+        _ => return None,
+    };
+    if data.len() < name_len {
+        return None;
+    }
+    let service = if category == protocol::KEY_CAT_OTP && data.len() >= name_len + protocol::SERVICE_LEN_OTP {
+        cstr(&data[name_len..name_len + protocol::SERVICE_LEN_OTP])
+    } else {
+        String::new()
+    };
+    Some(KeyNameEntry { index, category: cat_str.into(), name: cstr(&data[0..name_len]), service })
+}
+
+// ── Incremental cache update after a local add / delete ─────────────────
+//
+// After KEY_COMMIT / KEY_GENERATE / KEY_DELETE the daemon used to re-read
+// the whole category over BLE, so the n-th import paid for n entry reads
+// (30 SSH keys ≈ 8 s per import, past the firmware's 10 s keystore
+// cooldown). Like the macOS app, we now patch the cache with the one entry
+// we already know and store the firmware's new (count, checksum). Anything
+// that does not line up falls back to the full sync.
+
+pub fn category_key(category: u8) -> Option<&'static str> {
+    match category {
+        protocol::KEY_CAT_SSH => Some("ssh"),
+        protocol::KEY_CAT_OTP => Some("otp"),
+        protocol::KEY_CAT_API => Some("api"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CacheChange {
+    /// One entry appended at index `count - 1`.
+    Added,
+    /// Entry at `index` removed; the firmware moved its last entry there
+    /// (swap-delete, immurok_keystore_delete).
+    Deleted { index: u8 },
+}
+
+/// Whether the cache can be patched instead of re-read. Requires the cache
+/// to have been in sync before the change (saved digest count == cached
+/// entries, indices 0..n) and the device count to have moved by exactly one.
+pub fn incremental_ok(saved: Option<&DigestEntry>, cached_indices: &[u8], new_count: u8, change: &CacheChange) -> bool {
+    let Some(saved) = saved else { return false };
+    let n = cached_indices.len();
+    if saved.count as usize != n {
+        return false;
+    }
+    let mut sorted = cached_indices.to_vec();
+    sorted.sort_unstable();
+    if sorted.iter().enumerate().any(|(i, &idx)| idx as usize != i) {
+        return false;
+    }
+    match change {
+        CacheChange::Added => new_count as usize == n + 1,
+        CacheChange::Deleted { index } => n > 0 && (*index as usize) < n && new_count as usize == n - 1,
+    }
+}
+
+/// Swap-delete on any cache vector, mirroring the firmware: drop `index`,
+/// and the entry that was last (index `old_count - 1`) takes its place.
+fn swap_delete<T>(entries: &mut Vec<T>, index: u8, old_count: u8, idx_of: impl Fn(&T) -> u8, set_idx: impl Fn(&mut T, u8)) {
+    entries.retain(|e| idx_of(e) != index);
+    let last = old_count.saturating_sub(1);
+    if index != last {
+        if let Some(e) = entries.iter_mut().find(|e| idx_of(e) == last) {
+            set_idx(e, index);
+        }
+    }
+    entries.sort_by_key(|e| idx_of(e));
+}
+
+pub fn apply_ssh_delete(entries: &mut Vec<SshKeyCacheEntry>, index: u8, old_count: u8) {
+    swap_delete(entries, index, old_count, |e| e.index, |e, i| e.index = i);
+}
+
+/// Swap-delete within one category of the shared OTP+API name list.
+pub fn apply_name_delete(entries: &mut Vec<KeyNameEntry>, category: &str, index: u8, old_count: u8) {
+    let (mut mine, others): (Vec<_>, Vec<_>) = entries.drain(..).partition(|e| e.category == category);
+    swap_delete(&mut mine, index, old_count, |e| e.index, |e, i| e.index = i);
+    entries.extend(others);
+    entries.extend(mine);
+}
+
 // ── JSON persistence helpers ────────────────────────────────
 
 fn save_json<T: Serialize + ?Sized>(path: &Path, data: &T) -> Result<(), String> {
@@ -232,6 +343,77 @@ fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    // ── incremental update ──────────────────────────────────
+
+    fn ssh_payload(name: &str, seed: u8) -> Vec<u8> {
+        let mut p = vec![0u8; 112];
+        p[..name.len()].copy_from_slice(name.as_bytes());
+        for (i, b) in p[16..80].iter_mut().enumerate() {
+            *b = seed.wrapping_add(i as u8);
+        }
+        p
+    }
+
+    fn names(cat: &str, n: u8) -> Vec<KeyNameEntry> {
+        (0..n).map(|i| KeyNameEntry { index: i, category: cat.into(), name: format!("{cat}{i}"), service: String::new() }).collect()
+    }
+
+    #[test]
+    fn parse_entries_from_import_payloads() {
+        let e = parse_ssh_entry(4, &ssh_payload("fake-ssh-05", 7)).unwrap();
+        assert_eq!((e.index, e.name.as_str()), (4, "fake-ssh-05"));
+        assert_eq!(e.public_key_blob.len(), 104);
+        assert!(e.fingerprint.starts_with("SHA256:"));
+        assert!(parse_ssh_entry(0, &[0u8; 79]).is_none());
+
+        let mut otp = vec![0u8; 30 + 30 + 20];
+        otp[..7].copy_from_slice(b"fake-ot");
+        otp[30..37].copy_from_slice(b"FakeSvc");
+        let n = parse_name_entry(9, protocol::KEY_CAT_OTP, &otp).unwrap();
+        assert_eq!((n.index, n.category.as_str(), n.name.as_str(), n.service.as_str()), (9, "otp", "fake-ot", "FakeSvc"));
+
+        let mut api = vec![0u8; 32 + 10];
+        api[..5].copy_from_slice(b"api-1");
+        let n = parse_name_entry(0, protocol::KEY_CAT_API, &api).unwrap();
+        assert_eq!((n.category.as_str(), n.name.as_str(), n.service.as_str()), ("api", "api-1", ""));
+        assert!(parse_name_entry(0, protocol::KEY_CAT_SSH, &api).is_none());
+    }
+
+    #[test]
+    fn incremental_needs_a_cache_in_sync_and_a_count_step_of_one() {
+        let d = DigestEntry { count: 3, checksum: 0x1234 };
+        assert!(incremental_ok(Some(&d), &[0, 1, 2], 4, &CacheChange::Added));
+        assert!(incremental_ok(Some(&d), &[2, 0, 1], 2, &CacheChange::Deleted { index: 1 }));
+        // No digest yet, cache drifted from digest, holes, wrong step:
+        assert!(!incremental_ok(None, &[0, 1, 2], 4, &CacheChange::Added));
+        assert!(!incremental_ok(Some(&d), &[0, 1], 3, &CacheChange::Added));
+        assert!(!incremental_ok(Some(&d), &[0, 1, 3], 4, &CacheChange::Added));
+        assert!(!incremental_ok(Some(&d), &[0, 1, 2], 5, &CacheChange::Added));
+        assert!(!incremental_ok(Some(&d), &[0, 1, 2], 3, &CacheChange::Deleted { index: 1 }));
+        assert!(!incremental_ok(Some(&d), &[0, 1, 2], 2, &CacheChange::Deleted { index: 3 }));
+    }
+
+    #[test]
+    fn delete_mirrors_firmware_swap_delete() {
+        // Middle: last entry moves into the hole.
+        let mut v = names("otp", 4);
+        v.extend(names("api", 2));
+        apply_name_delete(&mut v, "otp", 1, 4);
+        let otp: Vec<_> = v.iter().filter(|e| e.category == "otp").map(|e| (e.index, e.name.as_str())).collect();
+        assert_eq!(otp, vec![(0, "otp0"), (1, "otp3"), (2, "otp2")]);
+        // The other category is untouched.
+        let api: Vec<_> = v.iter().filter(|e| e.category == "api").map(|e| (e.index, e.name.as_str())).collect();
+        assert_eq!(api, vec![(0, "api0"), (1, "api1")]);
+
+        // Last entry: nothing moves.
+        let mut s: Vec<SshKeyCacheEntry> = (0..3).map(|i| parse_ssh_entry(i, &ssh_payload(&format!("k{i}"), i)).unwrap()).collect();
+        apply_ssh_delete(&mut s, 2, 3);
+        assert_eq!(s.iter().map(|e| (e.index, e.name.as_str())).collect::<Vec<_>>(), vec![(0, "k0"), (1, "k1")]);
+        apply_ssh_delete(&mut s, 0, 2);
+        assert_eq!(s.iter().map(|e| (e.index, e.name.as_str())).collect::<Vec<_>>(), vec![(0, "k1")]);
+    }
 
     // ── clear_caches ────────────────────────────────────────
 

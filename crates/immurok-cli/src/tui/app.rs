@@ -376,8 +376,6 @@ pub enum ActionResult {
     LogLine(String),
     /// log-tail pipe closed (process exited or readers hit EOF).
     LogEnded,
-    /// Startup silent check result: Some(version) if an update is available.
-    FwSilentCheck(Option<String>),
     /// fw prepare finished (firmware page entered / re-checked).
     FwPrepared(Box<Result<Option<crate::fwupdate::PreparedUpdate>, String>>),
     /// Live firmware push progress.
@@ -485,9 +483,6 @@ impl App {
                     self.busy = false;
                     self.enroll_active = false;
                     self.enroll_gate = false;
-                }
-                ActionResult::FwSilentCheck(v) => {
-                    self.fw_update_available = v;
                 }
                 ActionResult::FwPrepared(r) => match *r {
                     Ok(Some(prep)) => {
@@ -2543,52 +2538,17 @@ impl App {
         });
     }
 
-    /// Startup silent check (24h-throttled; design doc §3). Never blocks the
-    /// UI and never surfaces errors — failures just mean no hint.
-    pub fn spawn_fw_silent_check(&self) {
-        let tx = self.action_tx.clone();
-        thread::spawn(move || {
-            let result = (|| -> Option<String> {
-                let store = crate::fwupdate::store::FwStore::open_default().ok()?;
-                let m = crate::fwupdate::fetch_manifest_cached(
-                    &store,
-                    false,
-                    crate::fwupdate::unix_now(),
-                )
-                .ok()?;
-                let st = crate::fwupdate::query_device_status().ok()?;
-                if !st.connected {
-                    return None;
-                }
-                let device = immurok_common::fwupdate::version::normalize_semver(&st.version);
-                use immurok_common::fwupdate::planner::{self, UpdatePlan};
-                match planner::plan(&device, &m.latest.version, m.latest.min_direct.as_deref()) {
-                    UpdatePlan::UpToDate | UpdatePlan::Unknown => None,
-                    _ => Some(m.latest.version.clone()),
-                }
-            })();
-            let _ = tx.send(ActionResult::FwSilentCheck(result));
-        });
-    }
-
     pub fn fw_updating(&self) -> bool {
         matches!(self.fw_state, FwState::Updating { .. })
     }
 
-    /// Enter the Firmware page; kick off a check unless one is already
-    /// running or its result is still current.
+    /// Enter the Firmware page. No update check runs here: the update
+    /// server is contacted only when the user presses `r`.
     pub fn fw_enter(&mut self) {
         self.set_tab(Tab::Firmware);
-        if matches!(
-            self.fw_state,
-            FwState::Idle | FwState::Success(_) | FwState::Failed(_)
-        ) {
-            self.fw_recheck();
-        }
     }
 
-    /// Force a fresh check (bypasses the 24h throttle — mirrors the macOS
-    /// window's onAppear force check).
+    /// Manual check (`r`) — always a fresh manifest, no 24h cache.
     pub fn fw_recheck(&mut self) {
         if matches!(self.fw_state, FwState::Updating { .. } | FwState::Checking) {
             return;

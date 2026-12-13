@@ -17,7 +17,7 @@ fn open_store() -> FwStore {
     }
 }
 
-pub fn run_check(force: bool) {
+pub fn run_check() {
     let store = open_store();
     let st = match fwupdate::query_device_status() {
         Ok(s) => s,
@@ -27,7 +27,7 @@ pub fn run_check(force: bool) {
         super::error_exit("Device not connected.");
     }
     let device = normalize_semver(&st.version);
-    let m = match fwupdate::fetch_manifest_cached(&store, force, fwupdate::unix_now()) {
+    let m = match fwupdate::fetch_manifest_cached(&store, true, fwupdate::unix_now()) {
         Ok(m) => m,
         Err(e) => super::error_exit(&e.to_string()),
     };
@@ -85,6 +85,25 @@ pub fn run_update(yes: bool) {
     }
 
     println!();
+    let pb = progress_bar();
+    let mut progress = progress_reporter(&pb, prep.hops.len());
+
+    match fwupdate::execute(&store, &prep, &mut progress) {
+        Ok(()) => {
+            pb.finish_and_clear();
+            println!(
+                "\x1b[32mUpdate complete — device is now on {}.\x1b[0m",
+                prep.target_version
+            );
+        }
+        Err(e) => {
+            pb.finish_and_clear();
+            super::error_exit(&e.to_string());
+        }
+    }
+}
+
+fn progress_bar() -> ProgressBar {
     let pb = ProgressBar::new(1000);
     pb.set_style(
         ProgressStyle::with_template(
@@ -93,17 +112,21 @@ pub fn run_update(yes: bool) {
         .unwrap()
         .progress_chars("█░ "),
     );
+    pb
+}
 
-    let hops_total = prep.hops.len();
+/// Progress callback merging hops into one bar.
+fn progress_reporter(pb: &ProgressBar, hops_total: usize) -> impl FnMut(ProgressEvent) + '_ {
     // Within-hop fraction reached so far. `Stage` events must never regress
     // it (they'd otherwise snap the bar back to the hop baseline after
     // Transfer already reached ~1.0) — the "retry" stage is the one genuine
     // exception, since the push really does restart from ERASE. Reset when
     // the hop index advances, or hop N+1's early Stage events would inherit
     // hop N's 1.0 and briefly show the next hop as already complete.
+    let hops_total = hops_total.max(1);
     let mut last_frac: f64 = 0.0;
     let mut last_hop = usize::MAX;
-    let mut progress = |ev: ProgressEvent| {
+    move |ev: ProgressEvent| {
         let ev_hop = match ev {
             ProgressEvent::Stage { hop, .. }
             | ProgressEvent::Transfer { hop, .. }
@@ -137,15 +160,44 @@ pub fn run_update(yes: bool) {
         } else {
             pb.set_message(label.to_string());
         }
-    };
+    }
+}
 
-    match fwupdate::execute(&store, &prep, &mut progress) {
-        Ok(()) => {
+/// `fw flash <file>` — install a local .imfw. The package carries no
+/// version, so the target is only a hint from the file name; the device
+/// does the signature / anti-rollback checks and we report the version it
+/// comes back with.
+pub fn run_flash(path: &std::path::Path, yes: bool) {
+    let pkg = match fwupdate::local::load_local(path) {
+        Ok(p) => p,
+        Err(e) => super::error_exit(&e.to_string()),
+    };
+    let st = match fwupdate::query_device_status() {
+        Ok(s) => s,
+        Err(e) => super::error_exit(&e.to_string()),
+    };
+    if !st.connected {
+        super::error_exit("Device not connected.");
+    }
+    println!("Device firmware: {}", normalize_semver(&st.version));
+    println!("File:            {} ({} bytes)", pkg.file_name, pkg.size());
+    println!(
+        "Target version:  {}",
+        pkg.version_hint.as_deref().unwrap_or("unknown (not in the file name)")
+    );
+
+    if !yes && !confirm("Install this firmware? [y/N] ") {
+        println!("Aborted.");
+        return;
+    }
+
+    println!();
+    let pb = progress_bar();
+    let mut progress = progress_reporter(&pb, 1);
+    match fwupdate::local::execute_local(&pkg.data, &mut progress) {
+        Ok(v) => {
             pb.finish_and_clear();
-            println!(
-                "\x1b[32mUpdate complete — device is now on {}.\x1b[0m",
-                prep.target_version
-            );
+            println!("\x1b[32mUpdate complete — device is now on {}.\x1b[0m", v);
         }
         Err(e) => {
             pb.finish_and_clear();

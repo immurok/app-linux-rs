@@ -198,14 +198,22 @@ pub enum PamCommands {
 /// Firmware update subcommands.
 #[derive(Subcommand)]
 pub enum FwCommands {
-    /// Check for firmware updates
+    /// Check the update server for new firmware (always a fresh check)
     Check {
-        /// Bypass the 24h check throttle
-        #[arg(long)]
+        /// No-op, kept for compatibility: checks are never cached now
+        #[arg(long, hide = true)]
         force: bool,
     },
     /// Download and install the latest firmware
     Update {
+        /// Skip the confirmation prompt
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Install a local .imfw firmware file
+    Flash {
+        /// Path to the .imfw package
+        file: std::path::PathBuf,
         /// Skip the confirmation prompt
         #[arg(long, short = 'y')]
         yes: bool,

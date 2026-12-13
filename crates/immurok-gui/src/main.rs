@@ -11,6 +11,7 @@ mod device_illustration;
 mod enroll_dialog;
 mod errors;
 mod filter;
+mod fp_diag_dialog;
 mod gate_dialog;
 mod key_add_dialog;
 mod link_guide;

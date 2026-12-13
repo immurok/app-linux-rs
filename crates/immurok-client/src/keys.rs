@@ -125,6 +125,21 @@ pub fn get_api(name: &str) -> Result<String, String> {
     get_gated(KeyCategory::Api, name)
 }
 
+/// OpenSSH-style SHA256 fingerprint of an SSH entry's public key blob, the
+/// same string `ssh-keygen -l` prints (`SHA256:` + unpadded base64).
+/// Empty when the cached blob is missing or not valid base64.
+pub fn ssh_fingerprint(entry: &KeyEntry) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    match base64::engine::general_purpose::STANDARD.decode(entry.ssh_pubkey_b64.trim()) {
+        Ok(blob) if !blob.is_empty() => format!(
+            "SHA256:{}",
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(&blob))
+        ),
+        _ => String::new(),
+    }
+}
+
 pub fn ssh_public_key_line(entry: &KeyEntry) -> String {
     format!("ecdsa-sha2-nistp256 {} {}", entry.ssh_pubkey_b64, entry.name)
 }
@@ -206,6 +221,21 @@ pub fn delete_key(category: KeyCategory, index: u8) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn ssh_fingerprint_matches_ssh_keygen() {
+        let e = KeyEntry {
+            index: 0,
+            category: KeyCategory::Ssh,
+            name: "t".into(),
+            service: String::new(),
+            ssh_pubkey_b64: "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBIEUW5zmQItsId6Ul1IcYZPGm5BrwQpj2s354nc2hzHMhkt+1mpy0bsDtf3eCBparK3TDMdWwwUE0ydMAQJdzFU=".into(),
+        };
+        // `ssh-keygen -lf` on the same key.
+        assert_eq!(ssh_fingerprint(&e), "SHA256:jzRI0FCf9MBPm1aPuT4a5MIw3gFzFGOXIlrNn+oXo4o");
+        assert_eq!(ssh_fingerprint(&KeyEntry { ssh_pubkey_b64: "!!".into(), ..e }), "");
+    }
+
     use super::*;
     use serde_json::json;
 

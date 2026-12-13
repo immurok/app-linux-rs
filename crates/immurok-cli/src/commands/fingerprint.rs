@@ -102,7 +102,8 @@ pub fn run_enroll(slot: u8) {
         "Enrolling fingerprint slot {} (adjust finger position as prompted)",
         slot
     );
-    println!("  Next: {}", step_hint(1));
+    // 第 1 步两套引导相同，设备还没报 total。
+    println!("  Next: {}", step_hint(1, 0));
 
     // Poll for enrollment progress (6 captures × 30s max each = 180s)
     let max_polls = 2400; // ~360 seconds at 150ms intervals
@@ -151,7 +152,7 @@ pub fn run_enroll(slot: u8) {
         match event {
             0x00 => println!(
                 "  Press the sensor — next: {}",
-                step_hint(next_step)
+                step_hint(next_step, total)
             ),
             0x01 => {
                 if current < total {
@@ -159,7 +160,7 @@ pub fn run_enroll(slot: u8) {
                         "  Captured [{}/{}] — lift your finger. Next: {}",
                         current,
                         total,
-                        step_hint(next_step)
+                        step_hint(next_step, total)
                     );
                 } else {
                     println!("  Captured [{}/{}]", current, total);
@@ -171,6 +172,9 @@ pub fn run_enroll(slot: u8) {
                 println!("\x1b[32mFingerprint enrolled!\x1b[0m");
                 return;
             }
+            0x06 => println!("  Too similar to the last press. Shift your finger and press again."),
+            0x07 => println!("  Too little contact. Move a bit toward the center and press again."),
+            0x08 => println!("  The image is unclear. Dry your finger and press again."),
             0xFF => {
                 eprintln!("\x1b[31mEnrollment failed.\x1b[0m");
                 std::process::exit(1);

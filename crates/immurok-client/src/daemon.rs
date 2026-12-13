@@ -110,6 +110,19 @@ pub fn open_log_stream() -> Result<UnixStream, String> {
     Ok(stream)
 }
 
+/// Put the device in fingerprint diagnostic mode and stream its touch
+/// reports (`immurok_common::fp_diag::DiagMsg`, one per line). The mode
+/// lasts as long as the socket stays open; closing it switches it off.
+pub fn open_fp_diag_stream() -> Result<UnixStream, String> {
+    let path = immurok_common::paths::pam_socket();
+    let mut stream = UnixStream::connect(&path)
+        .map_err(|_| "Cannot connect to daemon. Is immurok-daemon running?".to_string())?;
+    stream
+        .write_all(b"SUBSCRIBE:FP_DIAG\n")
+        .map_err(|e| format!("Failed to subscribe: {}", e))?;
+    Ok(stream)
+}
+
 /// Where the daemon is running from, as it reports in `GET:INFO`.
 pub struct Isolation {
     /// True when the daemon runs as its own system user with the socket in

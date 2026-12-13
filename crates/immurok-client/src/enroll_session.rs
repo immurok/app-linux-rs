@@ -38,6 +38,10 @@ pub enum EnrollProgress {
     LiftFinger,
     /// Too similar to the previous frame — shift and press again.
     Overlap,
+    /// Too little of the finger was on the sensor; press again.
+    ImageSmall,
+    /// The image was unclear; press again.
+    ImageMessy,
     Processing,
     Complete,
     Failed(String),
@@ -154,6 +158,8 @@ pub fn drive(
             EnrollStatus::Captured { current, total } => tick(step_event(current, total)),
             EnrollStatus::LiftFinger => tick(EnrollProgress::LiftFinger),
             EnrollStatus::Overlap => tick(EnrollProgress::Overlap),
+            EnrollStatus::ImageSmall => tick(EnrollProgress::ImageSmall),
+            EnrollStatus::ImageMessy => tick(EnrollProgress::ImageMessy),
             EnrollStatus::Processing => tick(EnrollProgress::Processing),
             EnrollStatus::Complete => {
                 tick(EnrollProgress::Complete);
@@ -327,6 +333,27 @@ mod tests {
         assert_eq!(events[1], EnrollProgress::Step { next_step: 3, captured: 2, total: 6 });
         assert_eq!(events[2], EnrollProgress::Overlap);
         assert_eq!(events[3], EnrollProgress::Step { next_step: 3, captured: 2, total: 6 });
+    }
+
+    #[test]
+    fn rejected_image_does_not_advance_or_fail() {
+        use EnrollStatus as S;
+        let (events, outcome) = script(
+            vec![
+                Ok(S::Captured { current: 5, total: 9 }),
+                Ok(S::ImageSmall),
+                Ok(S::Waiting { current: 5, total: 9 }),
+                Ok(S::ImageMessy),
+                Ok(S::Complete),
+            ],
+            0,
+            None,
+        );
+        assert_eq!(outcome, Outcome::Complete);
+        assert_eq!(events[1], EnrollProgress::Step { next_step: 6, captured: 5, total: 9 });
+        assert_eq!(events[2], EnrollProgress::ImageSmall);
+        assert_eq!(events[3], EnrollProgress::Step { next_step: 6, captured: 5, total: 9 });
+        assert_eq!(events[4], EnrollProgress::ImageMessy);
     }
 
     #[test]

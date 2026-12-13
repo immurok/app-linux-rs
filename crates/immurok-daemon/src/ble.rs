@@ -25,11 +25,12 @@ use tracing::{debug, error, info, warn};
 use zbus::zvariant::OwnedValue;
 
 use immurok_common::dual_host::{classify_pair_button, parse_slot_status, PairButtonEvent};
+use immurok_common::fp_diag::{DiagMsg, FpDiagEvent};
 use immurok_common::protocol::*;
 use immurok_common::security;
 use immurok_common::types::{EnrollEvent, PairProgress, PairingData};
 
-use crate::coordinator::{BleCommand, BleResult, Coordinator};
+use crate::coordinator::{BleCommand, BleResult, Coordinator, KeyCacheUpdate};
 use crate::keystore;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -1102,6 +1103,24 @@ async fn route_notification(
         return;
     }
 
+    // 1a. Diagnostic mode (the GUI's Fingerprint Test window is open): touch
+    //     reports go to the viewer, and a long press is shown there instead
+    //     of locking the screen. Only read while the mode is on, so an 8-byte
+    //     0x24 frame can never be mistaken for anything else.
+    if coordinator.fp_diag_on.load(Ordering::Relaxed) {
+        if let Some(ev) = FpDiagEvent::from_notification(data) {
+            info!("FP diag: outcome={} ack=0x{:02x} slot={} score={} ms={}",
+                  ev.outcome as u8, ev.ack, ev.slot, ev.score, ev.elapsed_ms);
+            let _ = coordinator.fp_diag_tx.send(DiagMsg::Touch(ev));
+            return;
+        }
+        if first == NOTIFY_LOCK_REQUEST && len == 1 {
+            info!("FP diag: long press (lock suppressed)");
+            let _ = coordinator.fp_diag_tx.send(DiagMsg::LongPress);
+            return;
+        }
+    }
+
     // 1b. Long-press lock request: [0x23] = 1 byte. Independent of any
     //     preceding 0x21 — coordinator decides whether to act based on
     //     settings + screen state + recent auth flow window.
@@ -1426,6 +1445,93 @@ async fn sync_ssh_keys(
     Ok(())
 }
 
+/// Patch the key cache after one local add / delete (see
+/// `BleCommand::ApplyKeyChange`). One KEY_COUNT round trip (plus one entry
+/// read for KEY_GENERATE) instead of re-reading the whole category; any
+/// mismatch falls back to `sync_ssh_keys`.
+async fn apply_key_change(
+    helper: &mut HelperIO,
+    state: &mut BleState,
+    coordinator: &Arc<Coordinator>,
+    notify_rx: &mut mpsc::Receiver<Vec<u8>>,
+    category: u8,
+    update: KeyCacheUpdate,
+) -> Result<(), String> {
+    let Some(key) = keystore::category_key(category) else {
+        return sync_ssh_keys(helper, state, coordinator, notify_rx).await;
+    };
+    let digests_path = coordinator.state_dir.join(KEYSTORE_DIGESTS_FILE);
+    let mut digests = keystore::load_digests(&digests_path);
+    let (count, checksum) = get_key_count_inner(helper, state, coordinator, notify_rx, category).await?;
+    let change = match &update {
+        KeyCacheUpdate::Imported { .. } | KeyCacheUpdate::Generated => keystore::CacheChange::Added,
+        KeyCacheUpdate::Deleted { index } => keystore::CacheChange::Deleted { index: *index },
+    };
+
+    let ssh_path = coordinator.state_dir.join(SSH_KEYS_FILE);
+    let names_path = coordinator.state_dir.join(KEY_NAMES_FILE);
+    let mut ssh = Vec::new();
+    let mut names = Vec::new();
+    let cached_indices: Vec<u8> = if category == KEY_CAT_SSH {
+        ssh = keystore::load_ssh_keys(&coordinator.state_dir);
+        ssh.iter().map(|e| e.index).collect()
+    } else {
+        names = keystore::load_key_names(&coordinator.state_dir);
+        names.iter().filter(|e| e.category == key).map(|e| e.index).collect()
+    };
+    if !keystore::incremental_ok(digests.get(key), &cached_indices, count, &change) {
+        info!("{} cache not patchable (count={}) — full re-sync", key, count);
+        return sync_ssh_keys(helper, state, coordinator, notify_rx).await;
+    }
+
+    match update {
+        KeyCacheUpdate::Imported { .. } | KeyCacheUpdate::Generated => {
+            let idx = count - 1;
+            let data = match update {
+                KeyCacheUpdate::Imported { payload } => payload,
+                _ => match read_key_entry_inner(helper, state, coordinator, notify_rx, category, idx).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        warn!("Reading new {} entry {} failed: {} — full re-sync", key, idx, e);
+                        return sync_ssh_keys(helper, state, coordinator, notify_rx).await;
+                    }
+                },
+            };
+            if category == KEY_CAT_SSH {
+                let Some(entry) = keystore::parse_ssh_entry(idx, &data) else {
+                    return sync_ssh_keys(helper, state, coordinator, notify_rx).await;
+                };
+                ssh.push(entry);
+            } else {
+                let Some(entry) = keystore::parse_name_entry(idx, category, &data) else {
+                    return sync_ssh_keys(helper, state, coordinator, notify_rx).await;
+                };
+                names.push(entry);
+            }
+        }
+        KeyCacheUpdate::Deleted { index } => {
+            let old_count = count + 1;
+            if category == KEY_CAT_SSH {
+                keystore::apply_ssh_delete(&mut ssh, index, old_count);
+            } else {
+                keystore::apply_name_delete(&mut names, key, index, old_count);
+            }
+        }
+    }
+
+    if category == KEY_CAT_SSH {
+        keystore::save_ssh_keys_to(&ssh_path, &ssh)?;
+    } else {
+        keystore::save_key_names_to(&names_path, &names)?;
+    }
+    digests.insert(key.into(), keystore::DigestEntry { count, checksum });
+    if let Err(e) = keystore::save_digests(&digests_path, &digests) {
+        warn!("Failed to save digests: {}", e);
+    }
+    info!("{} cache patched (count={} checksum=0x{:08x})", key, count, checksum);
+    Ok(())
+}
+
 /// Digest hit predicate. checksum == 0 always misses (old firmware sentinel
 /// or genuinely empty category — full re-read on either is cheap and safe).
 fn digest_hit(saved: Option<&keystore::DigestEntry>, count: u8, checksum: u32) -> bool {
@@ -1515,26 +1621,11 @@ async fn read_ssh_entries(
     let mut entries = Vec::new();
     for idx in 0..count {
         match read_key_entry_inner(helper, state, coordinator, notify_rx, category, idx).await {
-            Ok(data) => {
-                // SSH entry layout: name[16] + pubkey_LE[64] = 80 bytes minimum
-                if data.len() < 80 {
-                    debug!("Key slot {} too short ({}B), skipping", idx, data.len());
-                    continue;
-                }
-                let name_bytes: Vec<u8> = data[0..16].iter().copied().take_while(|&b| b != 0).collect();
-                let name = String::from_utf8_lossy(&name_bytes).to_string();
-                let pubkey_le = &data[16..80];
-                let pubkey_be = keystore::convert_endianness_64(pubkey_le);
-                if let Some(blob) = keystore::build_ssh_public_key_blob(&pubkey_be) {
-                    let fingerprint = keystore::compute_fingerprint(&blob);
-                    entries.push(keystore::SshKeyCacheEntry {
-                        index: idx,
-                        name,
-                        public_key_blob: blob,
-                        fingerprint,
-                    });
-                }
-            }
+            // SSH entry layout: name[16] + pubkey_LE[64] = 80 bytes minimum
+            Ok(data) => match keystore::parse_ssh_entry(idx, &data) {
+                Some(e) => entries.push(e),
+                None => debug!("Key slot {} too short ({}B), skipping", idx, data.len()),
+            },
             Err(e) => warn!("Failed to read key {}: {}", idx, e),
         }
     }
@@ -1557,46 +1648,15 @@ async fn read_name_entries(
         return Ok(vec![]);
     }
 
-    // Firmware entry name field width — used to be hardcoded to 16, but
-    // OTP names are 30B and API names are 32B in the firmware structs.
-    // The 16-byte read truncated long account names like
-    // "user@example.com" or "claude-anthropic-prod-key".
-    let name_len = match category {
-        KEY_CAT_OTP => NAME_LEN_OTP,
-        KEY_CAT_API => NAME_LEN_API,
-        _ => NAME_LEN_SSH,
-    };
-
     let mut entries = Vec::new();
     for idx in 0..count {
         match read_key_entry_inner(helper, state, coordinator, notify_rx, category, idx).await {
+            // Name field widths (OTP 30, API 32) and the OTP service field
+            // live in keystore::parse_name_entry.
             Ok(data) => {
-                if data.len() < name_len {
-                    continue;
+                if let Some(e) = keystore::parse_name_entry(idx, category, &data) {
+                    entries.push(e);
                 }
-                let name_bytes: Vec<u8> =
-                    data[0..name_len].iter().copied().take_while(|&b| b != 0).collect();
-                let name = String::from_utf8_lossy(&name_bytes).to_string();
-                // OTP entries carry an issuer/service field right after the
-                // name (otp_entry_t.service[30]); surface it in the cache.
-                let service = if category == KEY_CAT_OTP
-                    && data.len() >= name_len + SERVICE_LEN_OTP
-                {
-                    let svc_bytes: Vec<u8> = data[name_len..name_len + SERVICE_LEN_OTP]
-                        .iter()
-                        .copied()
-                        .take_while(|&b| b != 0)
-                        .collect();
-                    String::from_utf8_lossy(&svc_bytes).to_string()
-                } else {
-                    String::new()
-                };
-                entries.push(keystore::KeyNameEntry {
-                    index: idx,
-                    category: cat_str.to_string(),
-                    name,
-                    service,
-                });
             }
             Err(e) => warn!("Failed to read {} key name {}: {}", cat_str, idx, e),
         }
@@ -2191,9 +2251,8 @@ async fn handle_ble_command(
             let result = ota_write_only(helper, &data).await;
             let _ = reply.send(result);
         }
-        BleCommand::SyncKeys { reply } => {
-            info!("Key cache re-sync requested");
-            let result = sync_ssh_keys(helper, state, coordinator, notify_rx).await;
+        BleCommand::ApplyKeyChange { category, update, reply } => {
+            let result = apply_key_change(helper, state, coordinator, notify_rx, category, update).await;
             let _ = reply.send(result);
         }
         BleCommand::Disconnect => {

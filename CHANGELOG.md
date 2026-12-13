@@ -3,10 +3,74 @@
 All notable changes to the immurok Linux companion (daemon, CLI/TUI and PAM
 module) are documented here. Versions follow the workspace crate version.
 
-## Unreleased
+## 0.9.5-beta — 2026-12-13
+
+### Added
+
+- Firmware update from a local file. The Firmware group on the GUI's Device
+  page has a **From File…** button: pick a `.imfw` package, check the
+  device version, target version (read from the file name) and size, then
+  confirm. `immurok-cli fw flash <file.imfw>` does the same from a terminal
+  (`-y` skips the prompt). Both wait for the device to restart and report
+  the version it comes back with; the device itself still checks the
+  signature and refuses downgrades. `immurok-cli ota` is unchanged and stays
+  as the low-level push for development.
+- GUI: the Fingerprints page's **Test** button now opens a Fingerprint Test
+  window like the one in the macOS app (firmware 1.9.5 or later). Touch the
+  sensor a few times and it shows the success rate, the average score and
+  match time, the score range per finger, why touches failed, and a log of
+  every touch. It ends with a plain conclusion: clean the sensor, or
+  re-enroll the finger. **Copy Report** puts a text summary on the clipboard
+  for support; it carries slot numbers, not the names you gave your fingers.
+  While the window is open touches unlock nothing and a long press does not
+  lock the screen. Older firmware keeps the single-touch test.
+- Daemon: `SUBSCRIBE:FP_DIAG` socket stream. It holds the device in
+  diagnostic mode (`CMD 0x14`) while a viewer is connected and relays each
+  touch report (`0x24`). The mode ends when the viewer disconnects, and the
+  device drops it on its own after 60 s if the daemon goes away.
+
+### Changed
+
+- GUI Keys page: the API row's **Show** button is now **Copy**. After the
+  touch the value goes to the clipboard instead of a toast, and is cleared
+  after 30 s if the clipboard still holds it. The value is never displayed.
+- GUI Keys page: OTP, API and SSH are collapsible rows, collapsed by
+  default; the add button stays on each header. A fetched OTP code shows a
+  countdown ring for its 30 s period (red for the last 5 s) next to a Copy
+  button, the row's other buttons hide meanwhile, and the row goes back to
+  normal when the period ends. SSH rows show the key's SHA256 fingerprint
+  (as `ssh-keygen -l` prints it) instead of the key type. Toasts on this
+  page hide after 2 s.
+- Enrollment guidance: the left / right steps now say "Shift slightly left
+  2–5 mm" / "Shift slightly right 2–5 mm" instead of tilting 5–10°, in the
+  GUI, TUI and CLI. The GUI's enrollment dialog draws the same illustration
+  as the macOS app instead of a text arrow: a fixed sensor ring (narrower
+  than the finger, so the centred first step reads clearly) over a
+  rounded finger shape that slides to each step's position, with a pulsing
+  arrow for the direction. The finger flashes orange when it moves or when
+  a touch is rejected. The dialog's subtitle states the real touch count (6
+  or 9) instead of always "six".
+- Firmware updates are checked only when you ask. The GUI no longer checks
+  the update server each time the Device page opens, and the TUI no longer
+  checks at startup or when the Firmware tab opens. Use **Check for
+  Updates** (GUI), `r` on the Firmware tab (TUI) or `immurok-cli fw check`.
+  Opening the page still reads the device's version, so the old-signing-era
+  warning still shows without a network check.
+- `immurok-cli fw check` always asks the update server; it no longer reuses
+  a result from the last 24 hours. `--force` is still accepted and does
+  nothing.
 
 ### Security
 
+- Logs: secrets are masked with a fixed `********` instead of being cut
+  down to a length. Imports log as `KEY:IMPORT:********` (previously
+  `<N chars redacted>`, which still gave away the secret's length), and an
+  `imk run --agent` command logs as its variable names and program name with
+  everything else masked, e.g. `TOKEN=******** curl ********`. This applies
+  to the socket request log, the agent-context line of `AUTH` and the
+  `AGENT_APPROVE` line. The session agent no longer writes a protocol line
+  it does not recognise to the journal verbatim; only its first field is
+  kept. The rules live in one place (`immurok_common::redact`).
 - Daemon: the 0.9.4 fix took BLE frames out of the info log, but at info
   level (`RUST_LOG=immurok=info`) the daemon still logged every socket
   request verbatim. `KEY:IMPORT` / `KEY:OTP_IMPORT` / `KEY:API_IMPORT` carry
@@ -21,6 +85,35 @@ module) are documented here. Versions follow the workspace crate version.
 
 ### Fixed
 
+- Reading an API key value (GUI Copy, `imk get imk://api/...`) failed at
+  once with `READ_FAILED:0x11` unless a fingerprint had been matched in the
+  last 10 s. The firmware never prompts for API reads, it only reports that
+  a touch is needed; the daemon now asks for the touch (as macOS does) and
+  then reads the value.
+- Daemon: adding, generating or deleting a key got slower the fuller the
+  keystore was. After every such change the daemon re-read the whole
+  category from the device before answering, so the n-th import paid for n
+  entry reads. Around 30 SSH keys one import took over 10 s, past the
+  firmware's keystore cooldown, so bulk imports (`key import-otp`, scripts)
+  asked for a fingerprint again on almost every entry. The daemon now
+  patches its key cache with the one entry it already knows (for a
+  generated key it reads back just that entry) and stores the device's new
+  count and checksum, like the macOS app. If the cache and the device do
+  not line up it falls back to the full re-read.
+- GUI enrollment: when verifying with an already-enrolled finger fails
+  (no match after several touches, or the wait runs out), the error now
+  shows on the verify page with an error icon. It used to jump to the
+  capture page and show the error under an empty 0 % progress bar. The
+  verify page is also no longer padded to the capture page's height, which
+  left a large gap under the spinner.
+- Enrollment with firmware 1.9.6. That firmware enrolls in 9 touches (centre,
+  up, down, left, right and the four diagonals) and adds two retry states:
+  contact area too small (7) and image too noisy (8). Released Linux builds
+  treated both as a failed enrollment. They now shake the dialog and show a
+  hint without moving the progress, and the step hints for touches 6–9 point
+  diagonally (top-left, bottom-right, top-right, bottom-left) with matching
+  arrows in the GUI, TUI and CLI. 6-touch firmware is unchanged. The CLI also
+  prints a hint for "too much overlap" instead of the bare status code.
 - Screen unlock on Cinnamon (Linux Mint): touching an enrolled finger on the
   lock screen did nothing. `cinnamon-screensaver` never sets logind's
   `LockedHint`, which is the only thing the daemon reads to know the screen

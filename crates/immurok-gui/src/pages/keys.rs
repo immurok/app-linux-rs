@@ -1,16 +1,19 @@
-//! Keys page: SSH / OTP / API entries from the daemon cache.
+//! Keys page: SSH / OTP / API entries from the daemon cache, one collapsible
+//! row per category (collapsed by default).
 //!
-//! Secrets are shown for 30 s and nowhere else — the TUI's `SecretMessage`
-//! rule. An OTP code is shown inline on its row (large monospace + Copy);
-//! an API value goes in a toast. Either is cleared after 30 s, on reload,
-//! or when the page is switched away (`clear_codes`). Delete goes through
+//! Secrets are shown briefly and nowhere else — the TUI's `SecretMessage`
+//! rule. An OTP code is shown inline on its row with a countdown ring and a
+//! Copy button (the row's other buttons hide meanwhile); it is cleared when
+//! its 30 s TOTP period ends, on reload, or when the page is switched away
+//! (`clear_codes`). An API value is never shown: Copy puts it on the
+//! clipboard and clears it after 30 s if it is still there. Delete goes through
 //! the device's fingerprint gate, so the button shows a "touch" hint while
 //! waiting.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use adw::prelude::*;
 use gtk::glib;
@@ -18,7 +21,7 @@ use gtk4 as gtk;
 use libadwaita as adw;
 
 use immurok_client::keys::{
-    capacity, delete_key, get_api, get_otp, list_keys, ssh_public_key_line, KeyCategory, KeyEntry,
+    capacity, delete_key, get_api, get_otp, list_keys, ssh_fingerprint, ssh_public_key_line, KeyCategory, KeyEntry,
 };
 
 use super::{confirm, run_blocking};
@@ -37,28 +40,98 @@ fn cache_may_have_changed(previous: Option<bool>, now: bool) -> bool {
     matches!(previous, Some(p) if p != now)
 }
 
+/// Every toast on this page hides after this many seconds.
+const TOAST_SECS: u32 = 2;
+
+/// TOTP period the device computes codes for.
+const OTP_PERIOD_SECS: f64 = 30.0;
+/// The countdown ring turns red for the last few seconds, like macOS.
+const OTP_URGENT_SECS: f64 = 5.0;
+
+/// Seconds left in the TOTP period at `unix_secs`, in `(0, 30]`.
+fn otp_remaining(unix_secs: f64) -> f64 {
+    OTP_PERIOD_SECS - unix_secs.rem_euclid(OTP_PERIOD_SECS)
+}
+
+fn unix_now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// Countdown ring for a shown OTP code: the arc is the part of the current
+/// TOTP period that is left, green, red in the last 5 s.
+fn otp_ring() -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder()
+        .content_width(20)
+        .content_height(20)
+        .valign(gtk::Align::Center)
+        .tooltip_text("Time left for this code")
+        .build();
+    area.set_draw_func(|area, cr, w, h| {
+        #[allow(deprecated)]
+        let ctx = area.style_context();
+        #[allow(deprecated)]
+        let fg = ctx.color();
+        let rem = otp_remaining(unix_now());
+        #[allow(deprecated)]
+        let arc = if rem <= OTP_URGENT_SECS {
+            ctx.lookup_color("error_color").unwrap_or(gtk::gdk::RGBA::new(0.88, 0.11, 0.14, 1.0))
+        } else {
+            ctx.lookup_color("success_color").unwrap_or(gtk::gdk::RGBA::new(0.18, 0.76, 0.49, 1.0))
+        };
+        let (cx, cy) = (f64::from(w) / 2.0, f64::from(h) / 2.0);
+        let r = cx.min(cy) - 2.0;
+        let top = -std::f64::consts::FRAC_PI_2;
+        cr.set_line_width(2.5);
+        cr.set_source_rgba(f64::from(fg.red()), f64::from(fg.green()), f64::from(fg.blue()), 0.15);
+        cr.arc(cx, cy, r, 0.0, 2.0 * std::f64::consts::PI);
+        let _ = cr.stroke();
+        cr.set_line_cap(gtk::cairo::LineCap::Round);
+        cr.set_source_rgba(f64::from(arc.red()), f64::from(arc.green()), f64::from(arc.blue()), 1.0);
+        cr.arc(cx, cy, r, top, top + 2.0 * std::f64::consts::PI * rem / OTP_PERIOD_SECS);
+        let _ = cr.stroke();
+    });
+    area.add_tick_callback(|w, _| {
+        w.queue_draw();
+        glib::ControlFlow::Continue
+    });
+    area
+}
+
+/// An OTP code currently shown on a row, and how to put the row back.
+struct ShownCode {
+    row: adw::ActionRow,
+    /// Subtitle markup before the code replaced it.
+    subtitle: String,
+    /// The row's own buttons, hidden while the code is up.
+    hidden: Vec<gtk::Widget>,
+    /// Ring + Copy, removed again on clear.
+    added: Vec<gtk::Widget>,
+    /// Restored as the row's activatable widget.
+    primary: gtk::Button,
+}
+
 /// Title/subtitle for the clickable empty-state row shown when a category
 /// has no entries yet.
 fn empty_hint(cat: KeyCategory) -> (&'static str, &'static str) {
     match cat {
         KeyCategory::Otp => ("Add your first OTP entry", "Generates a 6-digit code after you touch the device"),
-        KeyCategory::Api => ("Add your first API key", "Shows the stored value after you touch the device"),
+        KeyCategory::Api => ("Add your first API key", "Copies the stored value after you touch the device"),
         KeyCategory::Ssh => ("Add your first SSH key", "Public key can be copied; signing goes through the SSH agent"),
     }
 }
 
 pub struct KeysPage {
     root: gtk::Widget,
-    groups: Vec<(KeyCategory, adw::PreferencesGroup)>,
+    groups: Vec<(KeyCategory, adw::ExpanderRow)>,
     add_buttons: Vec<(KeyCategory, gtk::Button)>,
-    rows: RefCell<Vec<(adw::PreferencesGroup, adw::ActionRow)>>,
+    rows: RefCell<Vec<(adw::ExpanderRow, adw::ActionRow)>>,
     counts: RefCell<HashMap<KeyCategory, usize>>,
     /// `None` until the first Dashboard poll reports a connection state.
     connected: Cell<Option<bool>>,
     toasts: adw::ToastOverlay,
-    /// Rows currently showing an inline OTP/API code: (row, original
-    /// subtitle markup, its Copy button), so `clear_codes` can restore them.
-    shown: RefCell<Vec<(adw::ActionRow, String, gtk::Button)>>,
+    /// Rows currently showing an inline OTP code, so `clear_codes` can
+    /// restore them.
+    shown: RefCell<Vec<ShownCode>>,
     /// Bumped every time a code is shown; a pending 30 s timeout only clears
     /// if the generation still matches, so an old timer firing after a
     /// newer code was shown (or `clear_codes` already ran) is a no-op.
@@ -68,11 +141,14 @@ pub struct KeysPage {
 impl KeysPage {
     pub fn new(toasts: &adw::ToastOverlay) -> Rc<Self> {
         let page = adw::PreferencesPage::new();
+        let list = adw::PreferencesGroup::new();
+        page.add(&list);
         let mut groups = Vec::new();
         let mut add_buttons = Vec::new();
         for cat in [KeyCategory::Otp, KeyCategory::Api, KeyCategory::Ssh] {
-            let g = adw::PreferencesGroup::builder()
+            let g = adw::ExpanderRow::builder()
                 .title(format!("{} (0/{})", cat.label(), capacity(cat)))
+                .expanded(false)
                 .build();
             let add = gtk::Button::builder()
                 .icon_name("list-add-symbolic")
@@ -80,8 +156,8 @@ impl KeysPage {
                 .tooltip_text(format!("Add {} entry", cat.label()))
                 .build();
             add.add_css_class("flat");
-            g.set_header_suffix(Some(&add));
-            page.add(&g);
+            g.add_action(&add);
+            list.add(&g);
             groups.push((cat, g));
             add_buttons.push((cat, add));
         }
@@ -125,9 +201,9 @@ impl KeysPage {
         &self.root
     }
 
-    fn toast(&self, text: &str, secs: u32) {
+    fn toast(&self, text: &str) {
         let t = adw::Toast::new(text);
-        t.set_timeout(secs);
+        t.set_timeout(TOAST_SECS);
         self.toasts.add_toast(t);
     }
 
@@ -144,22 +220,44 @@ impl KeysPage {
     /// Hide every inline OTP code (page switch, reload, expiry).
     pub fn clear_codes(&self) {
         self.code_gen.set(self.code_gen.get().wrapping_add(1));
-        for (row, orig, copy) in self.shown.borrow_mut().drain(..) {
-            row.set_subtitle(&orig);
-            row.remove(&copy);
+        for c in self.shown.borrow_mut().drain(..) {
+            c.row.set_subtitle(&c.subtitle);
+            for w in &c.added {
+                c.row.remove(w);
+            }
+            for w in &c.hidden {
+                w.set_visible(true);
+            }
+            c.row.set_activatable_widget(Some(&c.primary));
         }
     }
 
-    /// Show `code` on `row` for 30 s with a Copy button.
-    fn show_code(self: &Rc<Self>, row: &adw::ActionRow, code: &str) {
+    /// Show `code` on `row` until its TOTP period ends: big monospace code,
+    /// then a countdown ring and a Copy button in place of the row's own
+    /// buttons (`primary` and its siblings).
+    fn show_code(self: &Rc<Self>, row: &adw::ActionRow, primary: &gtk::Button, code: &str) {
         self.clear_codes();
         let gen = self.code_gen.get();
-        let orig = row.subtitle().map(|s| s.to_string()).unwrap_or_default();
+        let subtitle = row.subtitle().map(|s| s.to_string()).unwrap_or_default();
         let pretty = if code.len() == 6 { format!("{} {}", &code[..3], &code[3..]) } else { code.to_string() };
         row.set_subtitle(&format!(
             "<span font_family=\"monospace\" size=\"x-large\" weight=\"bold\">{}</span>",
             glib::markup_escape_text(&pretty)
         ));
+
+        let mut hidden = Vec::new();
+        if let Some(parent) = primary.parent() {
+            let mut child = parent.first_child();
+            while let Some(w) = child {
+                child = w.next_sibling();
+                if w.is_visible() {
+                    w.set_visible(false);
+                    hidden.push(w);
+                }
+            }
+        }
+
+        let ring = otp_ring();
         let copy = gtk::Button::builder().icon_name("edit-copy-symbolic").valign(gtk::Align::Center).tooltip_text("Copy code").build();
         copy.add_css_class("flat");
         {
@@ -170,20 +268,29 @@ impl KeysPage {
                     display.clipboard().set_text(&code);
                 }
                 if let Some(this) = this.upgrade() {
-                    this.toast("Code copied", 2);
+                    this.toast("Code copied");
                 }
             });
         }
+        row.add_suffix(&ring);
         row.add_suffix(&copy);
+        row.set_activatable_widget(Some(&copy));
+
         let this = Rc::downgrade(self);
-        glib::timeout_add_local_once(Duration::from_secs(30), move || {
+        glib::timeout_add_local_once(Duration::from_secs_f64(otp_remaining(unix_now())), move || {
             if let Some(this) = this.upgrade() {
                 if this.code_gen.get() == gen {
                     this.clear_codes();
                 }
             }
         });
-        self.shown.borrow_mut().push((row.clone(), orig, copy));
+        self.shown.borrow_mut().push(ShownCode {
+            row: row.clone(),
+            subtitle,
+            hidden,
+            added: vec![ring.upcast(), copy.upcast()],
+            primary: primary.clone(),
+        });
     }
 
     fn populate(self: &Rc<Self>, entries: Vec<KeyEntry>) {
@@ -209,7 +316,7 @@ impl KeysPage {
                         this.open_add(cat);
                     }
                 });
-                group.add(&row);
+                group.add_row(&row);
                 self.rows.borrow_mut().push((group.clone(), row));
             }
         }
@@ -221,7 +328,7 @@ impl KeysPage {
             let subtitle = match entry.category {
                 KeyCategory::Otp => entry.service.clone(),
                 KeyCategory::Api => String::new(),
-                KeyCategory::Ssh => "ecdsa-sha2-nistp256".to_string(),
+                KeyCategory::Ssh => ssh_fingerprint(&entry),
             };
             // Title and subtitle are Pango markup (`AdwPreferencesRow`), so a
             // key named `a&b` would otherwise render blank and warn.
@@ -233,7 +340,7 @@ impl KeysPage {
             let primary = gtk::Button::builder()
                 .label(match entry.category {
                     KeyCategory::Otp => "Get code",
-                    KeyCategory::Api => "Show",
+                    KeyCategory::Api => "Copy",
                     KeyCategory::Ssh => "Copy public key",
                 })
                 .valign(gtk::Align::Center)
@@ -267,7 +374,7 @@ impl KeysPage {
                 this.delete_action(b.clone(), e.clone());
             });
 
-            group.add(&row);
+            group.add_row(&row);
             self.rows.borrow_mut().push((group.clone(), row));
         }
     }
@@ -304,14 +411,14 @@ impl KeysPage {
 
     fn open_add(self: &Rc<Self>, cat: KeyCategory) {
         if self.connected.get() != Some(true) {
-            self.toast("Device not connected", 3);
+            self.toast("Device not connected");
             return;
         }
         let this = self.clone();
         glib::spawn_future_local(async move {
             let Some(win) = this.root.root().and_then(|r| r.downcast::<gtk::Window>().ok()) else { return };
             if let Some(name) = crate::key_add_dialog::run(&win, cat).await {
-                this.toast(&format!("{} '{}' added", cat.label(), glib::markup_escape_text(&name)), 3);
+                this.toast(&format!("{} '{}' added", cat.label(), glib::markup_escape_text(&name)));
                 // The daemon re-syncs its cache after a successful write;
                 // give it a beat before re-reading.
                 glib::timeout_future(Duration::from_millis(500)).await;
@@ -328,7 +435,7 @@ impl KeysPage {
                     let line = ssh_public_key_line(&entry);
                     if let Some(display) = gtk::gdk::Display::default() {
                         display.clipboard().set_text(&line);
-                        this.toast("Public key copied", 3);
+                        this.toast("Public key copied");
                     }
                 }
                 KeyCategory::Otp | KeyCategory::Api => {
@@ -344,16 +451,25 @@ impl KeysPage {
                     .await;
                     button.set_label(&original);
                     button.set_sensitive(true);
-                    // `AdwToast:title` is Pango markup; an API value or name
-                    // containing `&` / `<` would render blank. The value is
-                    // still never logged — only escaped for display.
+                    // `AdwToast:title` is Pango markup; a name containing
+                    // `&` / `<` would render blank. The API value itself only
+                    // goes to the clipboard — never logged, never displayed.
                     match r {
-                        Some(Ok(value)) if entry.category == KeyCategory::Otp => this.show_code(&row, &value),
-                        Some(Ok(value)) => this.toast(
-                            &format!("{}: {}", glib::markup_escape_text(&entry.name), glib::markup_escape_text(&value)),
-                            30,
-                        ),
-                        Some(Err(e)) => this.toast(&format!("Read failed: {}", glib::markup_escape_text(&e)), 5),
+                        Some(Ok(value)) if entry.category == KeyCategory::Otp => this.show_code(&row, &button, &value),
+                        Some(Ok(value)) => match gtk::gdk::Display::default() {
+                            Some(display) => {
+                                let clipboard = display.clipboard();
+                                clipboard.set_text(&value);
+                                crate::output::clear_later(clipboard, &value, || {});
+                                this.toast(&format!(
+                                    "'{}' copied, cleared in {} s",
+                                    glib::markup_escape_text(&entry.name),
+                                    crate::output::CLIPBOARD_CLEAR_AFTER.as_secs()
+                                ));
+                            }
+                            None => this.toast("Copy failed: no display"),
+                        },
+                        Some(Err(e)) => this.toast(&format!("Read failed: {}", glib::markup_escape_text(&e))),
                         None => {}
                     }
                 }
@@ -376,19 +492,19 @@ impl KeysPage {
                 return;
             }
             button.set_sensitive(false);
-            this.toast("Touch the device to confirm deletion…", 30);
+            this.toast("Touch the device to confirm deletion…");
             let (cat, idx) = (entry.category, entry.index);
             let r = run_blocking(move || delete_key(cat, idx)).await;
             button.set_sensitive(true);
             match r {
                 Some(Ok(())) => {
-                    this.toast("Deleted", 3);
+                    this.toast("Deleted");
                     // The daemon re-syncs its cache after a successful delete;
                     // give it a beat before re-reading.
                     glib::timeout_future(Duration::from_millis(500)).await;
                     this.reload();
                 }
-                Some(Err(e)) => this.toast(&format!("Delete failed: {}", glib::markup_escape_text(&e)), 5),
+                Some(Err(e)) => this.toast(&format!("Delete failed: {}", glib::markup_escape_text(&e))),
                 None => {}
             }
         });
@@ -397,7 +513,17 @@ impl KeysPage {
 
 #[cfg(test)]
 mod tests {
-    use super::cache_may_have_changed;
+    use super::{cache_may_have_changed, otp_remaining};
+
+    /// The ring and the code's expiry follow the 30 s TOTP period.
+    #[test]
+    fn otp_remaining_counts_down_within_the_period() {
+        // 1_700_000_010 is a period boundary (multiple of 30).
+        assert_eq!(otp_remaining(1_700_000_020.0), 20.0);
+        assert_eq!(otp_remaining(1_700_000_039.5), 0.5);
+        // At the boundary a fresh period starts: full 30 s, never 0.
+        assert_eq!(otp_remaining(1_700_000_010.0), 30.0);
+    }
 
     /// The first poll after construction must not re-read: `new()` already
     /// loaded, and reloading would throw away a just-shown OTP code.

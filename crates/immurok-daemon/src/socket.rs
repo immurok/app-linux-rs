@@ -17,12 +17,13 @@ use tracing::{debug, info, warn};
 
 use immurok_common::dual_host::{self, ClearPath, SlotClearAck, SlotStatus};
 use immurok_common::protocol;
+use immurok_common::redact;
 use immurok_common::socket_proto::{
     parse_request, serialize_response, Request, Response, MAX_REQUEST_BYTES,
 };
 use immurok_common::types::PairProgress;
 
-use crate::coordinator::Coordinator;
+use crate::coordinator::{Coordinator, KeyCacheUpdate};
 use crate::ota;
 
 /// Main socket server loop.
@@ -276,41 +277,6 @@ fn split_request_chunk(chunk: &[u8]) -> Result<String, RequestError> {
     }
 }
 
-/// The request line as it may appear in the log.
-///
-/// The log is not private: `SUBSCRIBE:LOG` streams it to any user with an
-/// active session. So the secret-carrying requests are cut down to their
-/// verb — `KEY:*IMPORT:<hex>` holds an SSH private key, a TOTP seed or an API
-/// secret, and an `AGENT_APPROVE` command line routinely carries tokens in
-/// its arguments.
-fn loggable_request(line: &str) -> String {
-    if let Some(rest) = line.strip_prefix("KEY:") {
-        if let Some((sub, arg)) = rest.split_once(':') {
-            if sub.ends_with("IMPORT") {
-                return format!("KEY:{}:<{} chars redacted>", sub, arg.len());
-            }
-        }
-    }
-    if let Some(cmd) = line.strip_prefix("AGENT_APPROVE:") {
-        return format!("AGENT_APPROVE:{}", loggable_command(cmd));
-    }
-    line.to_string()
-}
-
-/// An agent command reduced to its program name and length, e.g.
-/// `curl … (57 chars)`. Leading `VAR=value` assignments are skipped (their
-/// values are exactly what must not be logged) and a path keeps only its
-/// basename.
-fn loggable_command(cmd: &str) -> String {
-    let prog = cmd
-        .split_whitespace()
-        .find(|t| !t.contains('='))
-        .map(|t| t.rsplit('/').next().unwrap_or(t))
-        .unwrap_or("");
-    let prog: String = prog.chars().take(64).collect();
-    format!("{} … ({} chars)", prog, cmd.chars().count())
-}
-
 /// Handle a single client connection.
 async fn handle_client(
     mut stream: UnixStream,
@@ -347,7 +313,7 @@ async fn handle_client(
         }
     };
     let line = line.as_str();
-    info!("Socket request: {}", loggable_request(line));
+    info!("Socket request: {}", redact::request(line));
 
     // Authorize per command, not per connection: the socket is machine-wide,
     // so a plain STATUS and a KEY:WRITE arriving on it are very different
@@ -372,6 +338,12 @@ async fn handle_client(
     // the file; it now lives in a directory they cannot enter.
     if line == "SUBSCRIBE:LOG" {
         return serve_log_stream(stream).await;
+    }
+
+    // Fingerprint Test window: diagnostic mode stays on for exactly as long
+    // as this connection is open.
+    if line == "SUBSCRIBE:FP_DIAG" {
+        return serve_fp_diag_stream(stream, coord).await;
     }
 
     // OTA commands use a persistent session
@@ -472,7 +444,7 @@ async fn serve_session_agent(
                                 let _ = coord.ui_cancel_tx.send(());
                             }
                             "" => {}
-                            other => debug!("Session agent sent unknown line: {}", other),
+                            other => debug!("Session agent sent unknown line: {}", redact::unknown_line(other)),
                         }
                     }
                 }
@@ -485,6 +457,105 @@ async fn serve_session_agent(
         *guard = None;
         info!("Session agent disconnected");
     }
+    Ok(())
+}
+
+/// How often the device is told to keep diagnostic mode on. It drops the
+/// mode by itself after 60 s, so a daemon that dies cannot leave
+/// touch-to-unlock switched off.
+const FP_DIAG_RENEW: Duration = Duration::from_secs(20);
+/// Retry pace while the mode is not running yet (command timed out, device
+/// busy with another gate).
+const FP_DIAG_RETRY: Duration = Duration::from_secs(5);
+
+/// Hold the device in fingerprint diagnostic mode while a viewer is
+/// connected, and relay every touch report to it.
+///
+/// The mode is tied to the connection rather than to an on/off request pair
+/// so that a viewer that crashes still switches it off.
+async fn serve_fp_diag_stream(mut stream: UnixStream, coord: Arc<Coordinator>) -> Result<(), String> {
+    use immurok_common::fp_diag::{DiagMsg, DiagState};
+
+    let mut rx = coord.fp_diag_tx.subscribe();
+    coord.fp_diag_viewers.fetch_add(1, Ordering::SeqCst);
+    info!("FP diag viewer connected");
+
+    let mut state: Option<DiagState> = None;
+    let mut last_try: Option<tokio::time::Instant> = None;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut probe = [0u8; 1];
+
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                let up = coord.is_connected.load(Ordering::Relaxed)
+                    && coord.is_device_verified.load(Ordering::Relaxed);
+                let mut next = state;
+                if !up {
+                    // The device forgets the mode when the link drops; turn
+                    // it back on as soon as the link is usable again.
+                    coord.fp_diag_on.store(false, Ordering::Relaxed);
+                    last_try = None;
+                    next = Some(DiagState::Disconnected);
+                } else {
+                    let pace = if state == Some(DiagState::Running) { FP_DIAG_RENEW } else { FP_DIAG_RETRY };
+                    if last_try.map_or(true, |t| t.elapsed() >= pace) {
+                        last_try = Some(tokio::time::Instant::now());
+                        match coord.ble_send(protocol::CMD_FP_DIAG, vec![1]).await {
+                            Ok((status, _)) if status == protocol::RSP_OK => {
+                                coord.fp_diag_on.store(true, Ordering::Relaxed);
+                                next = Some(DiagState::Running);
+                            }
+                            other => {
+                                debug!("FP diag enable failed: {:?}", other);
+                                // One failed renewal after it was running is
+                                // most likely a command timeout, not a
+                                // firmware that lacks the mode.
+                                if state != Some(DiagState::Running) {
+                                    next = Some(DiagState::Unsupported);
+                                }
+                            }
+                        }
+                    }
+                }
+                if next != state {
+                    state = next;
+                    if let Some(s) = state {
+                        let line = format!("{}\n", DiagMsg::State(s).to_line());
+                        if stream.write_all(line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            msg = rx.recv() => match msg {
+                Ok(m) => {
+                    if stream.write_all(format!("{}\n", m.to_line()).as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => break,
+            },
+            // Viewer went away.
+            r = stream.read(&mut probe) => match r {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            },
+        }
+    }
+
+    // Last viewer out switches the mode off. Stop reading 0x24 frames first,
+    // then tell the device.
+    if coord.fp_diag_viewers.fetch_sub(1, Ordering::SeqCst) == 1 {
+        coord.fp_diag_on.store(false, Ordering::Relaxed);
+        if coord.is_connected.load(Ordering::Relaxed) {
+            if let Err(e) = coord.ble_send(protocol::CMD_FP_DIAG, vec![0]).await {
+                warn!("FP diag disable failed (device expires it within 60 s): {}", e);
+            }
+        }
+    }
+    info!("FP diag viewer disconnected");
     Ok(())
 }
 
@@ -640,7 +711,7 @@ async fn handle_auth(
     if let Some(ref cmd) = agent_context {
         info!(
             "AUTH request: user={}, service={} (agent context: {})",
-            user, service, loggable_command(cmd)
+            user, service, redact::command(cmd)
         );
     } else {
         info!("AUTH request: user={}, service={}", user, service);
@@ -1360,7 +1431,7 @@ async fn handle_agent_approve(
     cmd: &str,
     stream: &mut UnixStream,
 ) -> Response {
-    info!("AGENT_APPROVE for command: {}", loggable_command(cmd));
+    info!("AGENT_APPROVE for command: {}", redact::command(cmd));
 
     // Register the caller so a later raw AUTH from one of its children can be
     // labelled as agent-driven in the log (see classify_agent_claim). The pid
@@ -1605,30 +1676,19 @@ async fn handle_get_api(
     };
 
     // Reuse the PAM in-flight slot — only one fingerprint gate at a time.
-    let (pending_tx, _pending_rx) = tokio::sync::oneshot::channel::<bool>();
+    let (pending_tx, pending_rx) = tokio::sync::oneshot::channel::<bool>();
     if !coord.try_set_pending_pam(pending_tx).await {
         return "ERROR:BUSY\n".to_string();
     }
-
-    // KEY_READ on api with offset=0 reads the full 160-byte entry
-    // (name[32] + key[128]) chunked. Firmware FP-gates KEY_READ for non-SSH
-    // categories; the gated send hides the WAIT_FP cycle from us.
-    let read_result = coord
-        .ble_send_fp_gated(protocol::CMD_KEY_READ, vec![protocol::KEY_CAT_API, idx, 0])
-        .await;
+    let authorized = api_secret_authorize(coord, idx, pending_rx).await;
     coord.deny_pending_pam().await;
-
-    match read_result {
-        Ok((status, _)) if status == protocol::RSP_OK => {}
-        Ok((status, _)) => return format!("ERROR:READ_FAILED:0x{:02x}\n", status),
-        Err(e) => return format!("ERROR:READ_FAILED:{}\n", e),
+    if let Err(e) = authorized {
+        return e;
     }
 
-    // Whether the gate just approved (placeholder payload) or the cooldown
-    // let the command through immediately (payload = first chunk frame),
-    // neither carries the assembled entry — run the chunked read loop from
-    // offset 0 now that the cooldown is armed. KEY_READ chunked response:
-    // [total][off][data...].
+    // Either cooldown is armed now: the name region (offset < 32) is always
+    // readable and the secret chunks ride the cooldown. KEY_READ chunked
+    // response: [total][off][data...].
     let mut full = Vec::new();
     let mut offset: u8 = 0;
     loop {
@@ -1656,6 +1716,48 @@ async fn handle_get_api(
         offset = full.len() as u8;
     }
     decode_api_secret(&full, name)
+}
+
+/// Payload of the secret-region probe: KEY_READ at offset 32 (first byte
+/// after `name[32]`).
+fn api_secret_probe_payload(idx: u8) -> Vec<u8> {
+    vec![protocol::KEY_CAT_API, idx, protocol::NAME_LEN_API as u8]
+}
+
+/// Make sure the next API secret read goes through.
+///
+/// The firmware never runs an FP gate for KEY_READ: a read in the secret
+/// region (offset >= 32) outside both the KEYSTORE and the AUTH cooldown
+/// just answers SEC_ERR_WAIT_FP — no gate, no LED. Like macOS
+/// (`apiSecretNeedsFingerprint` + `requestUnlock`), probe first and only
+/// when the device says so run AUTH_REQUEST, whose touch arms the AUTH
+/// cooldown that the secret read accepts. Returns the error line to send
+/// back on failure.
+async fn api_secret_authorize(
+    coord: &Arc<Coordinator>,
+    idx: u8,
+    pending_rx: tokio::sync::oneshot::Receiver<bool>,
+) -> Result<(), String> {
+    match coord.ble_send(protocol::CMD_KEY_READ, api_secret_probe_payload(idx)).await {
+        Ok((status, _)) if status == protocol::RSP_OK => return Ok(()),
+        Ok((status, _)) if status == protocol::RSP_WAIT_FP => {}
+        Ok((status, _)) => return Err(format!("ERROR:READ_FAILED:0x{:02x}\n", status)),
+        Err(e) => return Err(format!("ERROR:READ_FAILED:{}\n", e)),
+    }
+    // Same race as AGENT_APPROVE: a touch can resolve the pending slot via
+    // on_fp_match before AUTH_REQUEST's own WAIT_FP cycle finishes.
+    let approved = tokio::select! {
+        r = coord.ble_auth_request() => r.unwrap_or_else(|e| {
+            warn!("API read: AUTH_REQUEST failed: {}", e);
+            false
+        }),
+        r = pending_rx => r.unwrap_or(false),
+    };
+    if approved {
+        Ok(())
+    } else {
+        Err("ERROR:READ_FAILED:FP-gate failed\n".to_string())
+    }
 }
 
 fn decode_api_secret(entry: &[u8], name: &str) -> String {
@@ -1895,7 +1997,7 @@ async fn handle_key_command(line: &str, coord: &Arc<Coordinator>) -> String {
                 Ok((status, data)) if status == protocol::RSP_OK => {
                     let idx = if data.len() >= 3 { data[2] } else { 0 };
                     info!("SSH keypair generated at index {}", idx);
-                    let _ = coord.sync_keys().await;
+                    let _ = coord.apply_key_change(protocol::KEY_CAT_SSH, KeyCacheUpdate::Generated).await;
                     format!("OK:{}", idx)
                 }
                 Ok((status, _)) => fmt_write_status("GENERATE", status),
@@ -1917,7 +2019,7 @@ async fn handle_key_command(line: &str, coord: &Arc<Coordinator>) -> String {
 
             match coord.ble_send_fp_gated(protocol::CMD_KEY_DELETE, vec![cat, idx]).await {
                 Ok((status, _)) if status == protocol::RSP_OK => {
-                    let _ = coord.sync_keys().await;
+                    let _ = coord.apply_key_change(cat, KeyCacheUpdate::Deleted { index: idx }).await;
                     "OK:DELETED".to_string()
                 }
                 Ok((status, _)) => fmt_write_status("KEY_DELETE", status),
@@ -2109,7 +2211,9 @@ async fn handle_key_import_inner(
             if status == protocol::RSP_OK || status == protocol::RSP_FP_GATE_APPROVED =>
         {
             info!("{} key imported (appended at slot {})", label, count);
-            let _ = coord.sync_keys().await;
+            let _ = coord
+                .apply_key_change(cat, KeyCacheUpdate::Imported { payload: key_data.to_vec() })
+                .await;
             format!("OK:{}", count)
         }
         Ok((status, _)) => fmt_write_status("KEY_COMMIT", status),
@@ -2124,30 +2228,23 @@ async fn handle_key_import_inner(
 mod request_line_tests {
     use super::*;
 
+    /// The cooldown probe must hit the secret region: offsets < 32 (the
+    /// name) are always readable and would report OK without a cooldown.
     #[test]
-    fn imported_secrets_never_reach_the_log() {
-        let secret = "deadbeef".repeat(28);
-        for sub in ["IMPORT", "OTP_IMPORT", "API_IMPORT"] {
-            let logged = loggable_request(&format!("KEY:{sub}:{secret}"));
-            assert_eq!(logged, format!("KEY:{sub}:<224 chars redacted>"));
-            assert!(!logged.contains("deadbeef"));
-        }
+    fn api_secret_probe_targets_secret_region() {
+        let p = api_secret_probe_payload(7);
+        assert_eq!(p, vec![protocol::KEY_CAT_API, 7, 32]);
+        assert!(p[2] as usize >= protocol::NAME_LEN_API);
     }
 
+    // Redaction rules live in immurok_common::redact (tested there); this
+    // only pins that the daemon goes through them.
     #[test]
-    fn agent_command_is_logged_as_program_name_only() {
-        let logged = loggable_request(
-            "AGENT_APPROVE:TOKEN=s3cret /usr/bin/curl -H 'Authorization: Bearer abc' x",
-        );
-        assert!(logged.starts_with("AGENT_APPROVE:curl … ("), "{logged}");
-        assert!(!logged.contains("s3cret") && !logged.contains("abc"), "{logged}");
-    }
-
-    #[test]
-    fn harmless_requests_are_logged_verbatim() {
-        for line in ["STATUS", "AUTH:alice:sudo", "KEY:DELETE:ssh:0", "GET:api:github"] {
-            assert_eq!(loggable_request(line), line);
-        }
+    fn socket_log_uses_shared_redaction() {
+        let logged = redact::request(&format!("KEY:IMPORT:{}", "deadbeef".repeat(28)));
+        assert_eq!(logged, "KEY:IMPORT:********");
+        let logged = redact::request("AGENT_APPROVE:TOKEN=s3cret /usr/bin/curl -H 'Authorization: Bearer abc' x");
+        assert_eq!(logged, "AGENT_APPROVE:TOKEN=******** curl ********");
     }
 
     #[test]

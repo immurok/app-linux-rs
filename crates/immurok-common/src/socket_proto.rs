@@ -17,6 +17,7 @@
 //! | FP:STATUS           | `FP:STATUS`                        |
 //! | FP:LAST_MATCH       | `FP:LAST_MATCH`                    |
 //! | GATE:CANCEL         | `GATE:CANCEL`                      |
+//! | SUBSCRIBE:FP_DIAG   | `SUBSCRIBE:FP_DIAG` (stream, see `fp_diag`) |
 //! | PAIR:STATUS         | `PAIR:STATUS`                      |
 //! | PAIR:START          | `PAIR:START`                       |
 //! | PAIR:PROGRESS       | `PAIR:PROGRESS`                    |

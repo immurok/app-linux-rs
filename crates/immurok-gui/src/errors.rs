@@ -61,7 +61,7 @@ pub fn fw_friendly(e: &immurok_client::fwupdate::error::FwUpdateError) -> String
     use immurok_client::fwupdate::error::FwUpdateError as E;
     match e {
         E::LowBattery => "Battery below 30 % — charge the device first".into(),
-        E::ReconnectTimeout(_) => {
+        E::ReconnectTimeout(_) | E::RebootTimeout => {
             "Device did not come back after the update; power-cycle it and check again".into()
         }
         E::ManifestFetch(_) | E::Download(_) => "Could not reach the update server".into(),

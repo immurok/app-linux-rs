@@ -11,7 +11,8 @@
 //!   FP:VERIFY          → `OK:MATCH` | `OK:NO_MATCH` (FP-gated)
 
 use immurok_common::protocol::{
-    ENROLL_CAPTURED, ENROLL_COMPLETE, ENROLL_LIFT_FINGER, ENROLL_OVERLAP, ENROLL_PROCESSING,
+    ENROLL_CAPTURED, ENROLL_COMPLETE, ENROLL_IMAGE_MESSY, ENROLL_IMAGE_SMALL, ENROLL_LIFT_FINGER,
+    ENROLL_OVERLAP, ENROLL_PROCESSING,
     ENROLL_WAITING, MAX_FINGERPRINT_SLOTS, SWITCH_FINGER_SLOT, TOTAL_FINGERPRINT_SLOTS,
 };
 
@@ -78,6 +79,10 @@ pub enum EnrollStatus {
     LiftFinger,
     /// Frame too similar to the previous one; shift the finger, no progress.
     Overlap,
+    /// Too little contact area; the press did not count (firmware 1.9.6+).
+    ImageSmall,
+    /// Image too messy; the press did not count (firmware 1.9.6+).
+    ImageMessy,
     Complete,
     Failed,
 }
@@ -100,6 +105,8 @@ pub fn parse_fp_status(line: &str) -> Option<EnrollStatus> {
         ENROLL_PROCESSING => EnrollStatus::Processing,
         ENROLL_LIFT_FINGER => EnrollStatus::LiftFinger,
         ENROLL_OVERLAP => EnrollStatus::Overlap,
+        ENROLL_IMAGE_SMALL => EnrollStatus::ImageSmall,
+        ENROLL_IMAGE_MESSY => EnrollStatus::ImageMessy,
         ENROLL_COMPLETE => EnrollStatus::Complete,
         _ => EnrollStatus::Failed,
     })
@@ -187,6 +194,8 @@ mod tests {
         assert_eq!(parse_fp_status("OK:2:2:6"), Some(EnrollStatus::Processing));
         assert_eq!(parse_fp_status("OK:3:2:6"), Some(EnrollStatus::LiftFinger));
         assert_eq!(parse_fp_status("OK:6:2:6"), Some(EnrollStatus::Overlap));
+        assert_eq!(parse_fp_status("OK:7:5:9"), Some(EnrollStatus::ImageSmall));
+        assert_eq!(parse_fp_status("OK:8:5:9"), Some(EnrollStatus::ImageMessy));
         assert_eq!(parse_fp_status("OK:4:6:6"), Some(EnrollStatus::Complete));
         assert_eq!(parse_fp_status("OK:255:0:6"), Some(EnrollStatus::Failed));
         // Unknown code = failure, never silently "waiting".

@@ -52,22 +52,27 @@ fn copy_and_schedule_clear(app: &adw::Application, text: &str) -> Result<(), Str
     // Hold the app up for the whole 30 s instead.
     let hold = app.hold();
 
-    // Only clear if the clipboard still holds what we put there; the user
-    // may have copied something else in the meantime.
-    let ours = text.to_string();
     let app = app.clone();
+    clear_later(clipboard, text, move || {
+        app.withdraw_notification("quick-fill");
+        // Explicit: the app may exit the moment the last hold goes away.
+        drop(hold);
+    });
+    Ok(())
+}
+
+/// Clear `clipboard` after [`CLIPBOARD_CLEAR_AFTER`] if it still holds
+/// `text` — the user may have copied something else in the meantime.
+/// `done` runs once the wait is over, cleared or not.
+pub fn clear_later(clipboard: gtk::gdk::Clipboard, text: &str, done: impl FnOnce() + 'static) {
+    let ours = text.to_string();
     glib::spawn_future_local(async move {
-        // `hold` is moved into this future by the `drop` at the end; it lives
-        // exactly as long as the pending clear.
         glib::timeout_future(CLIPBOARD_CLEAR_AFTER).await;
         if let Ok(Some(current)) = clipboard.read_text_future().await {
             if current.as_str() == ours {
                 clipboard.set_text("");
             }
         }
-        app.withdraw_notification("quick-fill");
-        // Explicit: the app may exit the moment the last hold goes away.
-        drop(hold);
+        done();
     });
-    Ok(())
 }

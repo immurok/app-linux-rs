@@ -7,7 +7,7 @@
 //! - FP match routing: pending PAM → approve | screen locked → loginctl unlock | else → set pre-auth
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Notify, RwLock};
@@ -18,6 +18,19 @@ use tracing::{info, warn};
 
 use immurok_common::types::{DeviceStatus, EnrollEvent, PairProgress, PairingData};
 use crate::settings::Settings;
+
+/// What just changed in one keystore category (see `ApplyKeyChange`).
+#[derive(Debug, Clone)]
+pub enum KeyCacheUpdate {
+    /// KEY_COMMIT of an import; `payload` is what we wrote (its name and,
+    /// for SSH, public key are all the cache needs).
+    Imported { payload: Vec<u8> },
+    /// KEY_GENERATE: the public key only exists on the device, so the new
+    /// entry is read back (one entry, not the whole category).
+    Generated,
+    /// KEY_DELETE at `index` (firmware swap-delete).
+    Deleted { index: u8 },
+}
 
 /// Commands sent to ble.rs via channel
 #[derive(Debug)]
@@ -35,8 +48,11 @@ pub enum BleCommand {
     Pair {
         reply: tokio::sync::oneshot::Sender<BleResult>,
     },
-    /// Re-sync key cache from device after generate/import/delete.
-    SyncKeys {
+    /// Patch the key cache after one local add / delete instead of a full
+    /// re-read; falls back to the full sync when anything does not line up.
+    ApplyKeyChange {
+        category: u8,
+        update: KeyCacheUpdate,
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     /// AUTH_REQUEST: send 0x33, get WAIT_FP, wait for [00] success via auth_pending.
@@ -158,6 +174,14 @@ pub struct Coordinator {
     pub enroll_tx: broadcast::Sender<EnrollEvent>,
     pub fp_gate_tx: broadcast::Sender<FpGateEvent>,
 
+    // Fingerprint diagnostic mode (SUBSCRIBE:FP_DIAG, firmware 1.9.5+).
+    // `fp_diag_on` is true while the device has acknowledged the mode: only
+    // then are 0x24 frames read as touch reports and 0x23 long presses shown
+    // to the viewer instead of locking the screen.
+    pub fp_diag_on: AtomicBool,
+    pub fp_diag_viewers: AtomicUsize,
+    pub fp_diag_tx: broadcast::Sender<immurok_common::fp_diag::DiagMsg>,
+
     // PAM pending auth
     pending_pam: RwLock<Option<tokio::sync::oneshot::Sender<bool>>>,
     pre_auth: RwLock<Option<PreAuth>>,
@@ -253,6 +277,9 @@ impl Coordinator {
             fp_match_tx,
             enroll_tx,
             fp_gate_tx,
+            fp_diag_on: AtomicBool::new(false),
+            fp_diag_viewers: AtomicUsize::new(0),
+            fp_diag_tx: broadcast::channel(64).0,
             pending_pam: RwLock::new(None),
             pre_auth: RwLock::new(None),
             last_auth_flow: RwLock::new(None),
@@ -552,11 +579,11 @@ impl Coordinator {
         rx.await.map_err(|_| "BLE reply dropped".to_string())?
     }
 
-    /// Trigger key cache re-sync from device.
-    pub async fn sync_keys(&self) -> Result<(), String> {
+    /// Patch the key cache after a local add / delete (see `ApplyKeyChange`).
+    pub async fn apply_key_change(&self, category: u8, update: KeyCacheUpdate) -> Result<(), String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.ble_cmd_tx
-            .send(BleCommand::SyncKeys { reply: tx })
+            .send(BleCommand::ApplyKeyChange { category, update, reply: tx })
             .await
             .map_err(|_| "BLE channel closed".to_string())?;
         rx.await.map_err(|_| "BLE reply dropped".to_string())?

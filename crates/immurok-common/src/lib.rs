@@ -1,5 +1,7 @@
 pub mod dual_host;
+pub mod fp_diag;
 pub mod fwupdate;
+pub mod redact;
 pub mod pam;
 pub mod paths;
 pub mod protocol;

@@ -23,6 +23,9 @@ pub const CMD_ENROLL_START: u8 = 0x10;
 pub const CMD_ENROLL_CANCEL: u8 = 0x11;
 pub const CMD_DELETE_FP: u8 = 0x12;
 pub const CMD_FP_LIST: u8 = 0x13;
+/// Fingerprint diagnostic mode on/off, payload `[on:1]` (firmware 1.9.5+).
+/// Re-sending `[1]` renews it; the device drops it after 60 s on its own.
+pub const CMD_FP_DIAG: u8 = 0x14;
 pub const CMD_FP_MATCH_ACK: u8 = 0x22;
 pub const CMD_PAIR_INIT: u8 = 0x30;
 pub const CMD_PAIR_CONFIRM: u8 = 0x31;
@@ -89,6 +92,8 @@ pub const PAIR_BUTTON_FP_OK: u8 = 0x03;
 // Notification types (Device → App)
 pub const NOTIFY_FP_MATCH_SIGNED: u8 = 0x21;
 pub const NOTIFY_LOCK_REQUEST: u8 = 0x23;
+/// One touch outcome in diagnostic mode, 8 bytes. See `fp_diag`.
+pub const NOTIFY_FP_DIAG: u8 = 0x24;
 pub const NOTIFY_ENROLL_PROGRESS: u8 = 0x11;
 // Firmware 1.2.31+ emits this every ~3s during enroll step 1 polling to
 // keep the BLE link active (commit 25a2f19). 4-byte payload
@@ -134,6 +139,12 @@ pub const ENROLL_COMPLETE: u8 = 0x04;
 /// Mode-1 enrollment: the new frame overlaps the previous one too much.
 /// Not a failure — the user shifts the finger and presses again.
 pub const ENROLL_OVERLAP: u8 = 0x06;
+/// Firmware 1.9.6+: too little of the finger was on the sensor. The press
+/// does not count; press again.
+pub const ENROLL_IMAGE_SMALL: u8 = 0x07;
+/// Firmware 1.9.6+: the image was too messy to use. The press does not
+/// count; press again.
+pub const ENROLL_IMAGE_MESSY: u8 = 0x08;
 pub const ENROLL_FAILED: u8 = 0xFF;
 
 // Packet format

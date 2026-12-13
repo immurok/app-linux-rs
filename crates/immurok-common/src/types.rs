@@ -82,6 +82,10 @@ pub enum EnrollEvent {
     LiftFinger,
     /// Frame too similar to the previous one; progress does not advance.
     Overlap,
+    /// Too little contact area (firmware 1.9.6+); progress does not advance.
+    ImageSmall,
+    /// Image too messy (firmware 1.9.6+); progress does not advance.
+    ImageMessy,
     Complete,
     Failed,
 }
@@ -95,6 +99,8 @@ impl EnrollEvent {
             0x03 => Self::LiftFinger,
             0x04 => Self::Complete,
             0x06 => Self::Overlap,
+            0x07 => Self::ImageSmall,
+            0x08 => Self::ImageMessy,
             _ => Self::Failed,
         }
     }
@@ -198,6 +204,12 @@ mod enroll_overlap_tests {
         assert_eq!(EnrollEvent::from_notification(0x06, 2, 6), EnrollEvent::Overlap);
         assert_eq!(EnrollEvent::from_notification(0x04, 6, 6), EnrollEvent::Complete);
         assert_eq!(EnrollEvent::from_notification(0x7f, 0, 6), EnrollEvent::Failed);
+    }
+
+    #[test]
+    fn rejected_images_are_retakes_not_failures() {
+        assert_eq!(EnrollEvent::from_notification(0x07, 5, 9), EnrollEvent::ImageSmall);
+        assert_eq!(EnrollEvent::from_notification(0x08, 5, 9), EnrollEvent::ImageMessy);
     }
 
     #[test]

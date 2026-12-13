@@ -4,6 +4,7 @@
 
 pub mod error;
 pub mod http;
+pub mod local;
 pub mod push;
 pub mod store;
 

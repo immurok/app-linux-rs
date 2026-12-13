@@ -22,6 +22,8 @@ pub enum FwUpdateError {
     SignatureRejected,
     #[error("device did not report version {0} within 60s — it may still be verifying; run `immurok-cli fw check` in a minute")]
     ReconnectTimeout(String),
+    #[error("device did not reconnect within 60s after the update — it may still be verifying; check again in a minute")]
+    RebootTimeout,
     #[error("device battery too low — charge to at least 30% and retry")]
     LowBattery,
     #[error("storage error: {0}")]

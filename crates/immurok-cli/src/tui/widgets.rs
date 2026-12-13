@@ -439,10 +439,10 @@ fn draw_fingerprints(f: &mut Frame, app: &App, area: Rect) {
         let step = app.enroll_current.saturating_add(1).min(total);
         let hint = Paragraph::new(Line::from(vec![
             Span::styled(
-                format!("  {} ", step_arrow(step)),
+                format!("  {} ", step_arrow(step, total)),
                 Style::default().fg(WARN).add_modifier(Modifier::BOLD),
             ),
-            Span::raw(step_hint(step)),
+            Span::raw(step_hint(step, total)),
         ]));
         f.render_widget(hint, rows[1]);
 
@@ -863,7 +863,22 @@ fn draw_firmware(f: &mut Frame, app: &App, area: Rect) {
     );
 
     match &app.fw_state {
-        FwState::Idle | FwState::Checking => {
+        FwState::Idle => {
+            f.render_widget(
+                Paragraph::new(Span::styled(" Not checked.", Style::default().fg(DIM))),
+                rows[1],
+            );
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(" r", Style::default().fg(HOTKEY).add_modifier(Modifier::BOLD)),
+                    Span::styled(" check for updates · ", Style::default().fg(DIM)),
+                    Span::styled("Esc", Style::default().fg(HOTKEY).add_modifier(Modifier::BOLD)),
+                    Span::styled(" back", Style::default().fg(DIM)),
+                ])),
+                rows[4],
+            );
+        }
+        FwState::Checking => {
             f.render_widget(
                 Paragraph::new(Span::styled(" Checking for updates…", Style::default().fg(DIM))),
                 rows[1],
