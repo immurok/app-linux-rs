@@ -205,7 +205,7 @@ fn draw_dashboard(f: &mut Frame, app: &App, area: Rect) {
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "  start it with:  systemctl --user start immurok-daemon",
+                "  start it with:  sudo systemctl enable --now immurok-daemon",
                 Style::default().fg(DIM),
             )),
         ];

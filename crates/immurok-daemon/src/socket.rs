@@ -172,7 +172,7 @@ fn polkitd_uid() -> Option<u32> {
 ///
 /// The socket is machine-wide now (0666 in a root-owned directory), so "who
 /// may connect" is no longer the same question as "who may ask for this".
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
 enum Tier {
     /// PAM authentication. Only root and polkitd run pam_immurok.
     Auth,
@@ -198,6 +198,52 @@ fn tier_of(line: &str) -> Tier {
 /// device is paired per machine, and the person sitting at it is the one it
 /// belongs to. When logind cannot answer we fall back to the recorded owner
 /// uid rather than denying, so a broken/absent logind does not brick the CLI.
+/// Per (uid, tier): when a denial last reached the warn log, and how many
+/// were dropped since.
+type DenyLog = std::collections::HashMap<(u32, Tier), (std::time::Instant, u64)>;
+
+/// How often the same (uid, tier) denial may reach the warn log.
+const DENY_LOG_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Rate limit for "Denied ... request" warnings. A client that retries in a
+/// loop — the session agent of a lingering-only account has no active session
+/// and is refused every second (app-linux-rs#25) — would otherwise write one
+/// warning per attempt forever. Returns `Some(suppressed)` when this denial
+/// should be logged at warn (`suppressed` = how many were dropped since the
+/// last one), `None` when it should go to debug only.
+fn deny_log_gate(uid: u32, tier: Tier) -> Option<u64> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static SEEN: Mutex<Option<DenyLog>> = Mutex::new(None);
+    let mut guard = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+    deny_log_gate_in(guard.get_or_insert_with(HashMap::new), uid, tier, Instant::now())
+}
+
+fn deny_log_gate_in(
+    seen: &mut DenyLog,
+    uid: u32,
+    tier: Tier,
+    now: std::time::Instant,
+) -> Option<u64> {
+    match seen.get_mut(&(uid, tier)) {
+        Some((last, suppressed)) if now.duration_since(*last) < DENY_LOG_INTERVAL => {
+            *suppressed += 1;
+            None
+        }
+        Some((last, suppressed)) => {
+            let n = *suppressed;
+            *last = now;
+            *suppressed = 0;
+            Some(n)
+        }
+        None => {
+            seen.insert((uid, tier), (now, 0));
+            Some(0)
+        }
+    }
+}
+
 async fn authorize(tier: Tier, peer_uid: u32) -> Result<(), String> {
     if peer_uid == 0 {
         return Ok(());
@@ -322,7 +368,15 @@ async fn handle_client(
     // the user nothing.
     let tier = tier_of(line);
     if let Err(e) = authorize(tier, peer_uid).await {
-        warn!("Denied {:?} request from uid {}: {}", tier, peer_uid, e);
+        let verb = line.split(':').next().unwrap_or("");
+        match deny_log_gate(peer_uid, tier) {
+            Some(0) => warn!("Denied {:?} request ({}) from uid {}: {}", tier, verb, peer_uid, e),
+            Some(n) => warn!(
+                "Denied {:?} request ({}) from uid {}: {} ({} more since the last warning)",
+                tier, verb, peer_uid, e, n
+            ),
+            None => debug!("Denied {:?} request ({}) from uid {}: {}", tier, verb, peer_uid, e),
+        }
         let resp = serialize_response(&Response::Deny("NOT_AUTHORIZED".into()));
         let _ = stream.write_all(format!("{}\n", resp).as_bytes()).await;
         return Ok(());
@@ -621,6 +675,13 @@ async fn dispatch_request(
         Request::GateCancel => handle_gate_cancel(coord).await,
         Request::PairStatus => handle_pair_status(coord).await,
         Request::PairStart => {
+            // The pairer becomes the owner, and AUTH only ever approves the
+            // owner's account. Root as owner would make every sudo by the
+            // real user fail with NOT_OWNER (app-linux-rs#39), so refuse it.
+            if peer_uid_of(stream) == Some(0) {
+                warn!("PAIR:START refused: called as root; pair as the desktop user");
+                return Response::Error("PAIR_AS_ROOT".into());
+            }
             let resp = handle_pair_start(coord).await;
             // Whoever paired the device owns it. Recorded here (and by
             // `immurok-pam-helper migrate-daemon` for installs that predate
@@ -700,7 +761,7 @@ async fn handle_auth(
 ) -> Response {
     // Classify caller via /proc parent-chain marker scan. Helps distinguish
     // "user typed sudo in terminal" from "agent's wrapped command escaped
-    // the 5-min pre-auth window and re-hit raw AUTH". Currently only used
+    // the 10-second pre-auth window and re-hit raw AUTH". Currently only used
     // for log enrichment — daemon doesn't change behavior based on it
     // (Linux has no overlay distinguishing the two; the FP gate runs the
     // same way). But surfaced in journal for diagnostics.
@@ -761,6 +822,12 @@ async fn handle_auth(
     if !coord.is_device_verified.load(Ordering::Relaxed) {
         warn!("AUTH denied: device not verified");
         return Response::Deny("NOT_VERIFIED".into());
+    }
+    // Without pairing data `is_device_verified` is set just so pairing can
+    // run; nothing has proven the peer, so its bare RSP_OK must not approve.
+    if coord.pairing.read().await.is_none() {
+        warn!("AUTH denied: no pairing data");
+        return Response::Deny("NOT_PAIRED".into());
     }
 
     // 4. Race between BLE AUTH_REQUEST and proactive FP match (0x21).
@@ -1450,6 +1517,12 @@ async fn handle_agent_approve(
     if !coord.is_device_verified.load(Ordering::Relaxed) {
         warn!("AGENT_APPROVE rejected — device not verified");
         return Response::Error("NOT_VERIFIED".into());
+    }
+    // Same as AUTH: with no pairing nothing has proven the peer, and an
+    // approval here arms a sudo pre-auth window.
+    if coord.pairing.read().await.is_none() {
+        warn!("AGENT_APPROVE rejected — no pairing data");
+        return Response::Error("NOT_PAIRED".into());
     }
 
     // Reuse the same in-flight slot as PAM AUTH — only one fingerprint
@@ -2227,6 +2300,25 @@ async fn handle_key_import_inner(
 #[cfg(test)]
 mod request_line_tests {
     use super::*;
+
+    #[test]
+    fn repeated_denials_reach_warn_once_per_interval() {
+        use std::time::Instant;
+        let mut seen = std::collections::HashMap::new();
+        let t0 = Instant::now();
+        assert_eq!(deny_log_gate_in(&mut seen, 1001, Tier::Manage, t0), Some(0));
+        for k in 1..=5 {
+            let t = t0 + Duration::from_secs(k);
+            assert_eq!(deny_log_gate_in(&mut seen, 1001, Tier::Manage, t), None);
+        }
+        // Another uid or tier is tracked on its own.
+        assert_eq!(deny_log_gate_in(&mut seen, 1002, Tier::Manage, t0), Some(0));
+        assert_eq!(deny_log_gate_in(&mut seen, 1001, Tier::Auth, t0), Some(0));
+        // After the interval it warns again and reports what it swallowed.
+        let later = t0 + DENY_LOG_INTERVAL + Duration::from_secs(1);
+        assert_eq!(deny_log_gate_in(&mut seen, 1001, Tier::Manage, later), Some(5));
+        assert_eq!(deny_log_gate_in(&mut seen, 1001, Tier::Manage, later), None);
+    }
 
     /// The cooldown probe must hit the secret region: offsets < 32 (the
     /// name) are always readable and would report OK without a cooldown.

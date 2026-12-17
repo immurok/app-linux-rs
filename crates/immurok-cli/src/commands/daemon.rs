@@ -1,8 +1,9 @@
 //! `immurok-cli daemon` — background service management.
 //!
-//! The daemon runs as a systemd user service (immurok-daemon.service,
-//! installed to ~/.config/systemd/user/). Restart shells out to
-//! `systemctl --user`, then polls the daemon socket to confirm it is back.
+//! The daemon runs as a system service (immurok-daemon.service, user
+//! `immurok`) since the 0.6.0 privilege separation. Restart shells out to
+//! `systemctl restart` (systemd asks for authorization through polkit when
+//! run as a normal user), then polls the daemon socket to confirm it is back.
 
 use std::time::Duration;
 
@@ -14,22 +15,22 @@ const POLL_MAX: u32 = 20; // 20 × 500ms = 10s
 
 pub fn run_restart() {
     println!("Restarting immurok-daemon...");
-    let output = match std::process::Command::new("systemctl")
-        .args(["--user", "restart", "immurok-daemon"])
-        .output()
+    // Inherit stdio: as a normal user systemctl asks polkit for authorization
+    // and may need the terminal for that prompt.
+    let status = match std::process::Command::new("systemctl")
+        .args(["restart", "immurok-daemon"])
+        .status()
     {
-        Ok(o) => o,
+        Ok(s) => s,
         Err(e) => super::error_exit(&format!(
             "Failed to run systemctl: {} (is this a systemd system?)",
             e
         )),
     };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !status.success() {
         super::error_exit(&format!(
-            "systemctl --user restart immurok-daemon failed (exit {}):\n{}",
-            output.status.code().unwrap_or(-1),
-            stderr.trim()
+            "systemctl restart immurok-daemon failed (exit {})",
+            status.code().unwrap_or(-1)
         ));
     }
 

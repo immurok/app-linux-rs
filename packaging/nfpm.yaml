@@ -86,7 +86,9 @@ overrides:
       - pkexec
       - libnotify-bin
       - systemd
-      - dbus
+      # Ubuntu 26.10 ships dbus-broker, which provides only the virtual
+      # dbus-system-bus; older releases have just the dbus package (#34).
+      - dbus-system-bus | dbus
   rpm:
     depends:
       - python3

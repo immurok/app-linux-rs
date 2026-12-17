@@ -35,6 +35,20 @@ use tokio::process::{Child, Command};
 
 const RECONNECT_MIN: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
+/// Ceiling while the daemon keeps refusing us. A user manager that exists
+/// only through `loginctl enable-linger` never gets an active session, so
+/// it is refused for good (app-linux-rs#25); the slow ceiling keeps that
+/// from becoming a reconnect per second, while a real login that raced the
+/// session start (refused once, then fine) still recovers in a few seconds.
+const RECONNECT_DENIED_MAX: Duration = Duration::from_secs(300);
+
+/// How a connection to the daemon ended.
+enum End {
+    /// We subscribed and the daemon later closed the connection.
+    Closed,
+    /// The daemon answered the subscribe with a DENY (no active session).
+    Denied(String),
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -43,20 +57,38 @@ async fn main() {
     tokio::spawn(lock_hint::monitor());
 
     let mut backoff = RECONNECT_MIN;
+    let mut denials: u32 = 0;
     loop {
-        match run().await {
-            Ok(()) => {
+        let ceiling = match run().await {
+            Ok(End::Closed) => {
                 eprintln!("immurok-session-agent: daemon closed the connection");
                 backoff = RECONNECT_MIN;
+                denials = 0;
+                RECONNECT_MAX
             }
-            Err(e) => eprintln!("immurok-session-agent: {e}"),
-        }
+            Ok(End::Denied(why)) => {
+                // Say it once, not on every retry: the reason does not change.
+                if denials == 0 {
+                    eprintln!(
+                        "immurok-session-agent: daemon refused the subscription ({why}); \
+                         retrying with backoff up to {}s",
+                        RECONNECT_DENIED_MAX.as_secs()
+                    );
+                }
+                denials = denials.saturating_add(1);
+                RECONNECT_DENIED_MAX
+            }
+            Err(e) => {
+                eprintln!("immurok-session-agent: {e}");
+                RECONNECT_MAX
+            }
+        };
         tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(RECONNECT_MAX);
+        backoff = (backoff * 2).min(ceiling);
     }
 }
 
-async fn run() -> Result<(), String> {
+async fn run() -> Result<End, String> {
     let sock = immurok_common::paths::pam_socket();
     let stream = UnixStream::connect(&sock)
         .await
@@ -70,6 +102,7 @@ async fn run() -> Result<(), String> {
 
     let mut lines = BufReader::new(rx).lines();
     let mut dialog: Option<Child> = None;
+    let mut first = true;
     // Dropped when the connection does, which erases any half-drawn hint: if
     // the daemon dies mid-gate, the user's terminal must not keep spinning.
     let mut hints = tty::HintRenderer::default();
@@ -77,8 +110,19 @@ async fn run() -> Result<(), String> {
     loop {
         tokio::select! {
             line = lines.next_line() => match line {
-                Ok(Some(line)) => handle(line.trim(), &mut dialog, &mut hints).await,
-                Ok(None) => return Ok(()),
+                Ok(Some(line)) => {
+                    let line = line.trim();
+                    // The daemon answers a refused SUBSCRIBE with one DENY
+                    // line and closes; a granted one never sends DENY.
+                    if first {
+                        if let Some(why) = line.strip_prefix("DENY:") {
+                            return Ok(End::Denied(why.to_string()));
+                        }
+                    }
+                    first = false;
+                    handle(line, &mut dialog, &mut hints).await;
+                }
+                Ok(None) => return Ok(End::Closed),
                 Err(e) => return Err(format!("read failed: {e}")),
             },
             // The dialog exiting on its own is the user dismissing it —
@@ -87,7 +131,9 @@ async fn run() -> Result<(), String> {
             // the daemon telling us the request is already resolved.
             Some(code) = dialog_exit(&mut dialog) => {
                 dialog = None;
-                if code != Some(0) {
+                // 0: we closed it. DIALOG_NO_DISPLAY: it could not open a
+                // window at all — nobody cancelled anything.
+                if code != Some(0) && code != Some(DIALOG_NO_DISPLAY) {
                     if tx.write_all(b"UI:CANCEL\n").await.is_err() {
                         return Err("cancel write failed".into());
                     }
@@ -169,9 +215,51 @@ fn dialog_path() -> PathBuf {
     PathBuf::from("immurok-auth-dialog")
 }
 
+/// Exit code of `immurok-auth-dialog` when GTK cannot open a display.
+const DIALOG_NO_DISPLAY: i32 = 3;
+
+/// Variables a GUI child needs to reach the display.
+const DISPLAY_VARS: [&str; 3] = ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"];
+
+/// Display variables as the user manager knows them *now*.
+///
+/// The agent starts with `default.target`, which on X11 sessions is before
+/// the display manager has imported DISPLAY/XAUTHORITY into the user manager
+/// (app-linux-rs#11), so our own environment never has them. They are
+/// imported later, so ask for them each time a window is about to be opened.
+fn display_env() -> Vec<(String, String)> {
+    let mut vars: Vec<(String, String)> = DISPLAY_VARS
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
+        .collect();
+    if let Ok(out) = std::process::Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            for (k, v) in parse_display_env(&String::from_utf8_lossy(&out.stdout)) {
+                if !vars.iter().any(|(have, _)| *have == k) {
+                    vars.push((k, v));
+                }
+            }
+        }
+    }
+    vars
+}
+
+fn parse_display_env(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, v)| DISPLAY_VARS.contains(k) && !v.is_empty())
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
 fn spawn_dialog(args: &[&str]) -> Option<Child> {
     match Command::new(dialog_path())
         .args(args)
+        .envs(display_env())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -186,9 +274,27 @@ fn spawn_dialog(args: &[&str]) -> Option<Child> {
 
 fn notify(text: &str) {
     let _ = Command::new("notify-send")
+        .envs(display_env())
         .arg("immurok")
         .arg(text)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_env_keeps_only_display_vars() {
+        let text = "HOME=/home/a\nDISPLAY=:0\nXAUTHORITY=/run/user/1000/gdm/Xauthority\nWAYLAND_DISPLAY=\nPATH=/usr/bin\n";
+        assert_eq!(
+            parse_display_env(text),
+            vec![
+                ("DISPLAY".to_string(), ":0".to_string()),
+                ("XAUTHORITY".to_string(), "/run/user/1000/gdm/Xauthority".to_string()),
+            ]
+        );
+    }
 }

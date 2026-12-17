@@ -29,7 +29,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, GLib, Gtk, Pango
+from gi.repository import Adw, Gdk, GLib, Gtk, Pango
 
 
 def _truncate(text: str, limit: int = 300) -> str:
@@ -69,8 +69,11 @@ class AuthDialog(Adw.Application):
         # window width; icon/labels still render centered within it.
         content.set_halign(Gtk.Align.FILL)
 
-        # Icon: use a key in agent mode, fingerprint in normal mode
-        icon_name = "dialog-password-symbolic" if self.agent_mode else "fingerprint-symbolic"
+        # Icon: use a key in agent mode, fingerprint in normal mode. Themes
+        # disagree on the fingerprint icon's name (Adwaita has only
+        # auth-fingerprint-symbolic, app-linux-rs#14), so take the first
+        # one the current theme actually has.
+        icon_name = "dialog-password-symbolic" if self.agent_mode else _fingerprint_icon(win)
         icon = Gtk.Image.new_from_icon_name(icon_name)
         icon.set_pixel_size(56)
         if self.agent_mode:
@@ -217,6 +220,26 @@ class AuthDialog(Adw.Application):
         return GLib.SOURCE_REMOVE
 
 
+FINGERPRINT_ICONS = (
+    "auth-fingerprint-symbolic",
+    "fingerprint-symbolic",
+    "dialog-password-symbolic",
+)
+
+
+def _fingerprint_icon(widget: Gtk.Widget) -> str:
+    theme = Gtk.IconTheme.get_for_display(widget.get_display())
+    for name in FINGERPRINT_ICONS:
+        if theme.has_icon(name):
+            return name
+    return FINGERPRINT_ICONS[-1]
+
+
+# Exit code when there is no display to open a window on. The session agent
+# treats it as "could not show", not as the user cancelling the request.
+EXIT_NO_DISPLAY = 3
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="immurok auth dialog")
     p.add_argument("--agent", action="store_true",
@@ -230,6 +253,14 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    # No display (e.g. started before the session imported DISPLAY, see
+    # app-linux-rs#11): fail quietly. The fingerprint request itself still
+    # works; only the prompt is missing.
+    # (Gtk.init_check() is not enough: PyGObject initialises GTK on import
+    # and a second init_check() reports success even with no display.)
+    if Gdk.Display.get_default() is None:
+        print("immurok-auth-dialog: cannot open a display", file=sys.stderr)
+        sys.exit(EXIT_NO_DISPLAY)
     app = AuthDialog(
         agent_mode=args.agent,
         command=args.command,

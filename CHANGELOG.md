@@ -3,6 +3,69 @@
 All notable changes to the immurok Linux companion (daemon, CLI/TUI and PAM
 module) are documented here. Versions follow the workspace crate version.
 
+## 0.9.6-beta — 2026-12-17
+
+### Security
+
+- Daemon: the session-start challenge no longer fails open. A device that
+  answered `CHALLENGE` with something other than a valid HMAC (twice), or
+  did not answer it at all, used to be marked verified on the assumption it
+  ran pre-CHALLENGE firmware. Every shipped firmware supports the challenge,
+  so that fallback only let a peer without the shared key skip it. The
+  session now ends and the daemon reconnects and challenges again
+  (app-linux-rs#38). A device that answers the challenge with "not paired"
+  is reported as no longer paired, and the session stays up so it can be
+  paired again. Per-request approvals are still a bare OK from the
+  device; binding them to a nonce needs a firmware change.
+- Daemon: `AUTH` and `AGENT_APPROVE` are refused while this computer has no
+  pairing data. The device counts as "verified" then only so that pairing
+  can run, and nothing has proven the peer.
+
+### Fixed
+
+- Screen unlock on COSMIC: its locker honours logind's `Unlock` but never
+  sets `LockedHint`, so a touch on the lock screen did nothing. In a COSMIC
+  session (logind's `Desktop`) a touch with no pending request is now sent
+  as `Unlock` even though the daemon cannot see the lock; the polkit/login
+  follow-up pre-auth is still armed only when `LockedHint` showed the screen
+  locked. Other desktops are unchanged, so long-press lock keeps working
+  there; on COSMIC a long press right after a touch is still taken as the
+  tail of an unlock (app-linux-rs#17, by Kelvin Chung).
+- Daemon: `IMMUROK_ADAPTER` in `/etc/immurok/daemon.env` picks the Bluetooth
+  adapter (name or MAC) on machines with more than one; unset, the default
+  adapter is used as before (app-linux-rs#12, by chaseungjoon).
+- `sudo -i` on Debian/Ubuntu now takes a fingerprint. It uses its own PAM
+  service (`/etc/pam.d/sudo-i`); turning sudo on or off now updates that
+  file too when the distribution ships it (app-linux-rs#35).
+- Pairing as root (`sudo immurok-cli pair`) recorded root as the device
+  owner, after which the real user's sudo was always refused with
+  `NOT_OWNER`. Pairing as root is now refused with an explanation, and an
+  owner of root left by an older version is replaced on the next pairing by
+  a normal user (app-linux-rs#39).
+- The session agent of an account with no active session (a lingering-only
+  service account) reconnected once a second forever, and the daemon logged
+  a warning for each attempt. The agent now backs off up to 5 minutes while
+  it is refused, and the daemon logs the same refusal at most once every 10
+  minutes, naming the request (app-linux-rs#25).
+- The auth dialog crashed on X11 sessions where the session agent started
+  before the display was up (it never had `DISPLAY`). The agent now takes
+  the display variables from the user manager each time it opens a dialog
+  or notification, and the dialog exits quietly when there is still no
+  display instead of being read as a cancel (app-linux-rs#11).
+- The auth dialog showed a missing-image icon on Adwaita, which names the
+  icon `auth-fingerprint-symbolic`. It now uses the first fingerprint icon
+  the theme has (app-linux-rs#14).
+- `immurok-cli daemon restart` ran `systemctl --user`, but the daemon has
+  been a system service since 0.6.0. It now restarts the system unit
+  (polkit asks for authorization). The setup wizard and the TUI suggested
+  `systemctl start` / `systemctl --user start`; both now say
+  `sudo systemctl enable --now immurok-daemon` (app-linux-rs#18, #41).
+- `imk` help said an agent approval arms a 5-minute sudo window; it is 10
+  seconds (app-linux-rs#41).
+- Debian/Ubuntu package: depends on `dbus-system-bus | dbus`, so it installs
+  on Ubuntu 26.10, which ships dbus-broker (app-linux-rs#34).
+- The polkit policy's vendor URL pointed at an old repository.
+
 ## 0.9.5-beta — 2026-12-13
 
 ### Added

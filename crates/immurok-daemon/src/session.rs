@@ -110,6 +110,41 @@ pub async fn session_locked(session_id: &str) -> Option<bool> {
     parse_locked_hint(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// The session's desktop, per logind's `Desktop` (from `XDG_SESSION_DESKTOP`),
+/// lower-cased. `None` when logind cannot say or the field is empty.
+pub async fn session_desktop(session_id: &str) -> Option<String> {
+    let out = tokio::process::Command::new("loginctl")
+        .arg("show-session")
+        .arg(session_id)
+        .arg("-p")
+        .arg("Desktop")
+        .arg("--value")
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let d = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
+    (!d.is_empty()).then_some(d)
+}
+
+/// Desktops whose locker honours logind's `Unlock` but never sets
+/// `LockedHint`, so the daemon cannot tell when they are locked.
+///
+/// A touch there is sent as `Unlock` without knowing the screen is locked
+/// (app-linux-rs#17). That is kept to this list on purpose: on a desktop that
+/// does set the hint, treating every touch as an unlock would also swallow
+/// the long-press lock that follows a touch (see
+/// `Coordinator::handle_lock_request`). Cinnamon is not here: the session
+/// agent mirrors its screensaver into the hint.
+const UNLOCK_WITHOUT_LOCKED_HINT: &[&str] = &["cosmic"];
+
+pub fn locked_hint_unreliable(desktop: &str) -> bool {
+    let d = desktop.to_lowercase();
+    UNLOCK_WITHOUT_LOCKED_HINT.iter().any(|name| d.contains(name))
+}
+
 fn parse_locked_hint(out: &str) -> Option<bool> {
     match out.trim() {
         "yes" => Some(true),
@@ -125,7 +160,10 @@ fn parse_locked_hint(out: &str) -> Option<bool> {
 /// uninstall/factory-reset action.
 pub fn record_owner(uid: u32) {
     let path = paths::state_dir().join("owner");
-    if path.exists() {
+    // An existing owner is kept — except root, which older versions recorded
+    // when pairing ran under sudo (app-linux-rs#39). Root never sends AUTH for
+    // itself, so that record only ever locked the real user out.
+    if path.exists() && read_owner(&path) != Some(0) {
         return;
     }
     if let Err(e) = std::fs::write(&path, format!("{}\n", uid)) {
@@ -157,6 +195,15 @@ mod tests {
         assert!(!parse_user_state("closing\n"));
         assert!(!parse_user_state("lingering\n"));
         assert!(!parse_user_state(""));
+    }
+
+    #[test]
+    fn locked_hint_unreliable_only_for_listed_desktops() {
+        assert!(locked_hint_unreliable("cosmic"));
+        assert!(locked_hint_unreliable("COSMIC"));
+        for d in ["gnome", "ubuntu", "kde", "plasma", "x-cinnamon", "sway", "hyprland", ""] {
+            assert!(!locked_hint_unreliable(d), "{d}");
+        }
     }
 
     #[test]

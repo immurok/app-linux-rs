@@ -8,6 +8,8 @@
 #        immurok-pam-helper purge-daemon [--keep-state|--purge-state]
 #
 # service: sudo | polkit-1
+#          sudo-i —— Debian/Ubuntu 给 `sudo -i` 单独的 PAM 服务；跟随 sudo：
+#          add/remove sudo 时只要 /etc/pam.d/sudo-i 存在就一并处理（#35）
 #          gdm-password —— 仅 remove 用：模块对它直接 PAM_IGNORE
 #          （pam/fp_policy.h），不再安装，但要能清掉旧版留下的那行。
 #
@@ -317,7 +319,7 @@ esac
 process_one() {
     local SERVICE="$1"
     case "$SERVICE" in
-        sudo|gdm-password|polkit-1) ;;
+        sudo|sudo-i|gdm-password|polkit-1) ;;
         *) echo "ERROR:INVALID_SERVICE($SERVICE)"; return 0 ;;
     esac
     local PAM_FILE="$PAM_D/$SERVICE"
@@ -401,5 +403,10 @@ process_one() {
 }
 
 if [ "$#" -eq 0 ]; then echo "ERROR:NO_SERVICE"; exit 1; fi
-for s in "$@"; do process_one "$s"; done
+for s in "$@"; do
+    process_one "$s"
+    # `sudo -i` 在 Debian/Ubuntu 走独立的 /etc/pam.d/sudo-i，不经过 sudo 那份。
+    # 它和 sudo 是同一个开关，只在发行版本来就有这个文件时才碰。
+    if [ "$s" = "sudo" ] && [ -f "$PAM_D/sudo-i" ]; then process_one sudo-i; fi
+done
 exit 0

@@ -71,9 +71,10 @@ Linux 5.10+, a BLE 4.2+ adapter, systemd (the daemon is a system service, the
 session agent a per-user one), PAM 1.4+, polkit 0.120+, and a GTK4-capable
 desktop.
 
-Screen unlock relies on logind's `LockedHint` for the session. GNOME and KDE
-set it themselves; on Cinnamon the session agent sets it from the screensaver's
-state. swaylock, i3lock and similar lockers are not detected, so the touch does
+Screen unlock sends logind's `Unlock` to the session when logind's
+`LockedHint` shows it locked, so it works on GNOME, KDE and Cinnamon (where
+the session agent sets the hint from the screensaver's state). COSMIC never
+sets the hint, so in a COSMIC session a touch is sent as `Unlock` anyway. swaylock, i3lock and similar lockers ignore `Unlock`, so the touch does
 nothing there; `sudo` and polkit still work.
 
 > musl distributions (Alpine, Void musl) are not supported — the PAM module needs glibc.

@@ -225,7 +225,7 @@ pub enum FwCommands {
 /// Daemon service subcommands.
 #[derive(Subcommand)]
 pub enum DaemonCommands {
-    /// Restart the daemon (systemctl --user restart immurok-daemon)
+    /// Restart the daemon (systemctl restart immurok-daemon)
     Restart,
 }
 

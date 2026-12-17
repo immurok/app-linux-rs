@@ -277,6 +277,23 @@ check "$(include_target_of "$SH_TMP/sudo")" system-auth "sudo 自愈后 include 
 grep -q 'pam_immurok.so timeout=10' "$SH_TMP/sudo" && r=no || r=ok
 check "$r" ok "sudo 不带 timeout=10（只有 polkit-1 带）"
 
+# (9) sudo-i 跟随 sudo（#35）：文件存在就一起加/删，不存在不新建
+rm -f "$SH_TMP"/* "$SH_VENDOR"/*
+printf 'auth\tsufficient\tpam_unix.so\n' > "$SH_TMP/sudo"
+printf '#%%PAM-1.0\n@include common-auth\n' > "$SH_TMP/sudo-i"
+out=$("$HELPER" add sudo)
+echo "$out" | grep -q 'OK:ADDED(sudo-i)' && r=ok || r=no
+check "$r" ok "add sudo 顺带 sudo-i"
+[ "$(grep -n pam_immurok "$SH_TMP/sudo-i" | cut -d: -f1)" = 2 ] && r=ok || r=no
+check "$r" ok "sudo-i 的行插在 @include 之前"
+"$HELPER" remove sudo >/dev/null
+grep -q pam_immurok "$SH_TMP/sudo-i" && r=no || r=ok
+check "$r" ok "remove sudo 顺带 sudo-i"
+rm -f "$SH_TMP/sudo-i"
+"$HELPER" add sudo >/dev/null
+[ -e "$SH_TMP/sudo-i" ] && r=no || r=ok
+check "$r" ok "没有 sudo-i 时不新建"
+
 rm -rf "$SH_TMP" "$SH_VENDOR"
 unset IMMUROK_PAM_VENDOR_D
 

@@ -4,7 +4,7 @@
 //! agent (Claude Code / Cursor / Cline / …) wraps a command with
 //! `imk run --agent -- <cmd>`, this binary asks the daemon to surface a
 //! desktop notification + terminal prompt for explicit fingerprint approval
-//! BEFORE the wrapped command runs. On success the daemon arms a 5-minute
+//! BEFORE the wrapped command runs. On success the daemon arms a 10-second
 //! sudo pre-auth window so any sudo invoked inside the wrapped command
 //! auto-passes without re-prompting.
 //!
@@ -61,7 +61,7 @@ fn print_usage(code: i32) -> i32 {
           imk version                            Print version\n\n\
         Notes:\n  \
           --agent surfaces a desktop notification and terminal prompt; you must\n  \
-          touch the device to approve. On success a 5-minute sudo pre-auth\n  \
+          touch the device to approve. On success a 10-second sudo pre-auth\n  \
           window is armed so any sudo inside COMMAND auto-passes.\n  \
           \n  \
           'get' for api/otp categories triggers a fingerprint gate; ssh just\n  \

@@ -9,6 +9,14 @@ use immurok_common::dual_host::{
 use crate::socket_client::DaemonClient;
 
 pub fn run_pair() {
+    // Whoever pairs becomes the device owner, and fingerprint sudo only works
+    // for the owner. The daemon refuses root too; saying so here is clearer.
+    if unsafe { libc::geteuid() } == 0 {
+        super::error_exit(
+            "Do not run `pair` with sudo or as root: the pairing user becomes the \
+             device owner. Run `immurok-cli pair` as your normal desktop user.",
+        );
+    }
     let mut client = match DaemonClient::connect() {
         Ok(c) => c,
         Err(e) => super::error_exit(&e),

@@ -35,6 +35,39 @@ use crate::keystore;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Environment variable that pins the daemon to one Bluetooth adapter.
+/// Accepts an adapter name (`hci1`) or its MAC address (`A8:29:DC:30:78:7A`).
+/// The MAC form is preferred: `hciN` numbering follows USB enumeration order
+/// and can swap between boots on machines with more than one adapter.
+const ADAPTER_ENV: &str = "IMMUROK_ADAPTER";
+
+/// The adapter the daemon talks to. Without `IMMUROK_ADAPTER` this is bluer's
+/// default (hci0 if present), so behaviour is unchanged for single-adapter
+/// machines. When it is set but matches nothing, fail instead of silently
+/// falling back: a fallback to the wrong adapter is exactly the "device
+/// connected in Bluetooth settings but invisible to immurok" symptom.
+async fn select_adapter(session: &bluer::Session) -> bluer::Result<bluer::Adapter> {
+    let wanted = match std::env::var(ADAPTER_ENV) {
+        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => return session.default_adapter().await,
+    };
+    for name in session.adapter_names().await? {
+        let adapter = session.adapter(&name)?;
+        if name.eq_ignore_ascii_case(&wanted) {
+            return Ok(adapter);
+        }
+        if let Ok(addr) = adapter.address().await {
+            if addr.to_string().eq_ignore_ascii_case(&wanted) {
+                return Ok(adapter);
+            }
+        }
+    }
+    Err(bluer::Error {
+        kind: bluer::ErrorKind::NotFound,
+        message: format!("{}={} matches no Bluetooth adapter", ADAPTER_ENV, wanted),
+    })
+}
+
 // ── Main run loop ───────────────────────────────────────────────────────────
 
 pub async fn run(coordinator: Arc<Coordinator>, mut cmd_rx: mpsc::Receiver<BleCommand>) {
@@ -151,7 +184,7 @@ fn classify_session_end(err: Option<&str>) -> LinkVerdict {
 /// still needs its dead link torn down.
 async fn drop_ghost_link() {
     let Ok(session) = bluer::Session::new().await else { return };
-    let Ok(adapter) = session.default_adapter().await else { return };
+    let Ok(adapter) = select_adapter(&session).await else { return };
     let Ok(addrs) = adapter.device_addresses().await else { return };
     for addr in addrs {
         let Ok(device) = adapter.device(addr) else { continue };
@@ -465,7 +498,7 @@ async fn wait_for_device_connected(coordinator: &Arc<Coordinator>) {
 /// don't want to wedge the wait loop behind a stuck D-Bus call.
 async fn try_active_connect() -> bool {
     let Ok(session) = bluer::Session::new().await else { return false };
-    let Ok(adapter) = session.default_adapter().await else { return false };
+    let Ok(adapter) = select_adapter(&session).await else { return false };
     let Ok(addrs) = adapter.device_addresses().await else { return false };
 
     for addr in addrs {
@@ -539,7 +572,7 @@ async fn cancel_connect_on(device: &bluer::Device) {
 /// suspend so no LE create-connection is carried across the sleep boundary.
 pub async fn cancel_pending_connect() {
     let Ok(session) = bluer::Session::new().await else { return };
-    let Ok(adapter) = session.default_adapter().await else { return };
+    let Ok(adapter) = select_adapter(&session).await else { return };
     let Ok(addrs) = adapter.device_addresses().await else { return };
     for addr in addrs {
         let Ok(device) = adapter.device(addr) else { continue };
@@ -561,7 +594,7 @@ pub async fn cancel_pending_connect() {
 pub async fn forget_bond(addr: &str) -> Result<(), String> {
     let parsed: bluer::Address = addr.parse().map_err(|e| format!("bad address {}: {}", addr, e))?;
     let session = bluer::Session::new().await.map_err(|e| e.to_string())?;
-    let adapter = session.default_adapter().await.map_err(|e| e.to_string())?;
+    let adapter = select_adapter(&session).await.map_err(|e| e.to_string())?;
     match tokio::time::timeout(Duration::from_secs(5), adapter.remove_device(parsed)).await {
         Ok(Ok(())) => {
             info!("Removed stale BlueZ bond {}", addr);
@@ -575,7 +608,7 @@ pub async fn forget_bond(addr: &str) -> Result<(), String> {
 /// Check if any immurok device is connected with services resolved (HID keyboard ready).
 async fn check_immurok_connected() -> bool {
     let Ok(session) = bluer::Session::new().await else { return false };
-    let Ok(adapter) = session.default_adapter().await else { return false };
+    let Ok(adapter) = select_adapter(&session).await else { return false };
     let Ok(addrs) = adapter.device_addresses().await else { return false };
     for addr in addrs {
         let Ok(device) = adapter.device(addr) else { continue };
@@ -594,7 +627,7 @@ async fn check_immurok_connected() -> bool {
 /// Also waits for GATT services to be resolved (instead of fixed sleep).
 async fn find_immurok_device_path() -> Result<Option<(String, String)>, BoxError> {
     let session = bluer::Session::new().await?;
-    let adapter = session.default_adapter().await?;
+    let adapter = select_adapter(&session).await?;
     let adapter_name = adapter.name().to_string();
 
     for addr in adapter.device_addresses().await? {
@@ -907,16 +940,7 @@ async fn connect_and_serve(
     let has_local_pairing = coordinator.pairing.read().await.is_some();
     let device_disowns_us = has_local_pairing && device_reported_paired == Some(false);
     if device_disowns_us {
-        error!(
-            "Device reports it is NOT paired with this host (factory reset, or this \
-             host's slot was cleared elsewhere). Refusing to mark the device verified."
-        );
-        coordinator
-            .device_reports_unpaired
-            .store(true, Ordering::Relaxed);
-        coordinator
-            .push_ui("NOTIFY:Device is no longer paired with this computer — run 'immurok-cli pair' to pair again")
-            .await;
+        note_device_disowns_us(coordinator, "GET_STATUS").await;
     } else {
         coordinator
             .device_reports_unpaired
@@ -955,6 +979,13 @@ async fn connect_and_serve(
                         warn!("Challenge-Response: HMAC mismatch — degraded mode");
                     }
                 }
+                Ok(rsp) if is_challenge_not_paired(&rsp) => {
+                    // GET_STATUS 没应答时走不到上面的 device_disowns_us，设备在
+                    // 这里第二次说「没配对」。以前这被当成「答非所问」，最终要么
+                    // 放行、要么结束会话进重连循环 —— 而重新配对恰恰需要一条
+                    // 活着的会话。不置 verified，会话留着。
+                    note_device_disowns_us(coordinator, "CHALLENGE").await;
+                }
                 Ok(rsp) => {
                     // 收到的不是 [0x38][hmac:8B]。以前这里直接「假定已验证」，
                     // 理由是兼容旧固件 —— 但那等于在最该警惕的时候放行：一次
@@ -980,34 +1011,33 @@ async fn connect_and_serve(
                                 warn!("Challenge-Response: HMAC mismatch on retry — degraded mode");
                             }
                         }
+                        Ok(rsp2) if is_challenge_not_paired(&rsp2) => {
+                            note_device_disowns_us(coordinator, "CHALLENGE").await;
+                        }
                         other => {
-                            // 两次都答不上 [0x38][hmac] —— 这才像是旧固件。保持
-                            // 兼容放行，但把两次的原始帧都记下来，以后要收紧这条
-                            // 分支（按固件版本判定）时有据可依。
-                            warn!(
+                            // 两次都答不上 [0x38][hmac]。以前这里「假定是旧固件」
+                            // 放行 —— 但 CHALLENGE 早在 1.2.x 之前就进了固件，出货
+                            // 设备全都支持，这条兼容分支只剩一个作用：让不持有共享
+                            // 密钥的对端靠「不好好回答」绕过验证（app-linux-rs#38）。
+                            // 现在一律不置 verified，结束会话交给外层重连重试。
+                            error!(
                                 "Challenge-Response: still unexpected on retry ({:?}) — \
-                                 assuming pre-CHALLENGE firmware",
+                                 device not verified, ending session",
                                 other.map(hex::encode)
                             );
-                            coordinator.is_device_verified.store(true, Ordering::Relaxed);
+                            return Err("challenge-response: no valid answer".into());
                         }
                     }
                 }
                 Err(e) => {
-                    // 「兼容旧固件」只有在确实和设备说上过话时才讲得通。本会话
-                    // 连 GET_STATUS 都没成功的话，我们对这台设备一无所知 ——
-                    // 那时候自称已验证，等于把「链路是坏的」谎报成「设备没问题」。
-                    if device_reported_paired.is_some() {
-                        warn!("Challenge-Response failed: {} — assuming pre-CHALLENGE firmware", e);
-                        coordinator.is_device_verified.store(true, Ordering::Relaxed);
-                    } else {
-                        error!(
-                            "Challenge-Response failed: {} — and GET_STATUS never answered \
-                             either, so nothing about this device is known. Ending session.",
-                            e
-                        );
-                        return Err(format!("no usable BLE link: {}", e).into());
-                    }
+                    // 超时/出错同理：拿不到有效 HMAC 就不能算验证通过（以前在
+                    // GET_STATUS 应答过时会「假定旧固件」放行，见 #38）。结束会话，
+                    // 外层带退避重连后重新挑战。
+                    error!(
+                        "Challenge-Response failed: {} — device not verified, ending session",
+                        e
+                    );
+                    return Err(format!("challenge-response failed: {}", e).into());
                 }
             }
         } else {
@@ -1297,6 +1327,31 @@ async fn route_notification(
     if let Some(tx) = state.pending_response.take() {
         let _ = tx.send(data.to_vec());
     }
+}
+
+/// `[0x38][0xFF]`: the firmware's answer to CHALLENGE when the active slot
+/// is not paired (`APP/hidkbd.c`, `IMMUROK_CMD_CHALLENGE`).
+fn is_challenge_not_paired(rsp: &[u8]) -> bool {
+    rsp.len() >= 2 && rsp.len() < 9 && rsp[0] == CMD_CHALLENGE && rsp[1] == 0xFF
+}
+
+/// The device says it is not paired with us although we hold a pairing.
+///
+/// Nothing may authenticate, so the device stays unverified; the session is
+/// kept alive because re-pairing (PAIR:* is on the firmware's pre-pair
+/// whitelist) needs one. The flag tells the UI why everything fails.
+async fn note_device_disowns_us(coordinator: &Arc<Coordinator>, via: &str) {
+    error!(
+        "Device reports it is NOT paired with this host ({}; factory reset, or this \
+         host's slot was cleared elsewhere). Refusing to mark the device verified.",
+        via
+    );
+    coordinator
+        .device_reports_unpaired
+        .store(true, Ordering::Relaxed);
+    coordinator
+        .push_ui("NOTIFY:Device is no longer paired with this computer — run 'immurok-cli pair' to pair again")
+        .await;
 }
 
 // ── FP match handling ───────────────────────────────────────────────────────
@@ -2334,7 +2389,18 @@ fn find_helper_script() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_session_end, is_link_lost_error, LinkVerdict};
+    use super::{classify_session_end, is_challenge_not_paired, is_link_lost_error, LinkVerdict};
+    use immurok_common::protocol::{CMD_CHALLENGE, RSP_OK};
+
+    #[test]
+    fn challenge_not_paired_reply_is_recognised() {
+        assert!(is_challenge_not_paired(&[CMD_CHALLENGE, 0xFF]));
+        // A real answer, a truncated one and other commands' frames are not.
+        assert!(!is_challenge_not_paired(&[CMD_CHALLENGE, 0xFF, 1, 2, 3, 4, 5, 6, 7]));
+        assert!(!is_challenge_not_paired(&[CMD_CHALLENGE]));
+        assert!(!is_challenge_not_paired(&[RSP_OK, 0xFF]));
+        assert!(!is_challenge_not_paired(&[CMD_CHALLENGE, 0x00]));
+    }
 
     #[test]
     fn link_lost_errors_are_recognised() {

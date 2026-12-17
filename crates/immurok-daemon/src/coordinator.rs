@@ -4,7 +4,7 @@
 //! - Shared state (pairing, settings, device_status, verified flag, screen_locked flag)
 //! - Channels for cross-module communication (BLE commands, FP match events, enroll events)
 //! - PAM pre-authorization window management
-//! - FP match routing: pending PAM → approve | screen locked → loginctl unlock | else → set pre-auth
+//! - FP match routing: pending PAM → approve | screen locked (or COSMIC) → loginctl unlock | else → ignore
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -125,10 +125,10 @@ pub struct Coordinator {
     pub device_status: RwLock<Option<DeviceStatus>>,
     pub is_device_verified: AtomicBool,
     /// Set ONLY when the challenge-response HMAC genuinely verified against
-    /// this host's shared key. Unlike `is_device_verified` — which is set
-    /// optimistically on an unexpected answer, a timeout, or no pairing at
-    /// all, for backwards compatibility — this is real proof, so it is the
-    /// only sound basis for "the slot the device is presenting is MINE".
+    /// this host's shared key. Unlike `is_device_verified` — which is also set
+    /// when there is no pairing at all, so that pairing itself can run — this
+    /// is real proof, so it is the only sound basis for "the slot the device
+    /// is presenting is MINE".
     /// 设备在 GET_STATUS 里自报「我没和你配对」。
     ///
     /// 设备被工厂复位（或本机对应的槽在别处被清掉）之后，主机的 pairing.json
@@ -319,7 +319,7 @@ impl Coordinator {
         true
     }
 
-    /// Core FP match routing logic — 3-way: pending PAM → approve | screen locked → unlock | else → pre-auth
+    /// Core FP match routing logic — 3-way: pending PAM → approve | screen locked (or COSMIC) → unlock | else → ignore
     pub async fn on_fp_match(&self, page_id: u16) {
         // Broadcast to all subscribers (TUI, socket status)
         let _ = self.fp_match_tx.send(FpMatchEvent { page_id });
@@ -340,12 +340,26 @@ impl Coordinator {
         }
 
         // 2. Screen locked + unlock enabled? → loginctl unlock-session
+        //
+        // "Locked" normally means LockedHint says so. On a desktop whose
+        // locker never sets the hint (COSMIC, app-linux-rs#17) we cannot know,
+        // so a touch there is sent as Unlock regardless. Only there: elsewhere
+        // treating every touch as an unlock would also stamp last_auth_flow
+        // and swallow the long-press lock that follows the touch.
         let settings = self.settings.read().await;
-        if self.screen_locked.load(Ordering::Relaxed) && settings.unlock_screen {
-            drop(settings);
-            info!("FP match → unlocking screen");
+        let unlock_on = settings.unlock_screen;
+        drop(settings);
+        let known_locked = self.screen_locked.load(Ordering::Relaxed);
+        if unlock_on && (known_locked || self.locked_hint_unreliable().await) {
+            info!("FP match → unlocking screen (LockedHint locked: {known_locked})");
             *self.last_auth_flow.write().await = Some(Instant::now());
-            self.unlock_screen().await;
+            if self.unlock_screen().await && known_locked {
+                self.set_pre_auth(
+                    Duration::from_secs(immurok_common::protocol::PRE_AUTH_DURATION_SECS),
+                    UNLOCK_FOLLOWUP_SERVICES,
+                )
+                .await;
+            }
             return;
         }
 
@@ -356,7 +370,6 @@ impl Coordinator {
         //    any same-UID process could ride it. Refuse to grant authority
         //    without explicit context. AGENT_APPROVE will be the future
         //    explicit-context entry for non-PAM commands.
-        drop(settings);
         info!("FP match → no auth context, ignoring (no pre-auth armed)");
     }
 
@@ -417,6 +430,15 @@ impl Coordinator {
         }
     }
 
+    /// Whether the owner's session runs a desktop whose locker never sets
+    /// `LockedHint` (see `session::locked_hint_unreliable`).
+    async fn locked_hint_unreliable(&self) -> bool {
+        let Some(id) = self.target_session().await else { return false };
+        crate::session::session_desktop(&id)
+            .await
+            .is_some_and(|d| crate::session::locked_hint_unreliable(&d))
+    }
+
     /// The owner's graphical session id.
     ///
     /// `loginctl unlock-session` with no argument acts on *the caller's own*
@@ -428,10 +450,10 @@ impl Coordinator {
         crate::session::graphical_session_id(uid).await
     }
 
-    async fn unlock_screen(&self) {
+    async fn unlock_screen(&self) -> bool {
         let Some(session_id) = self.target_session().await else {
             warn!("Cannot unlock: no graphical session for the device owner");
-            return;
+            return false;
         };
         let result = tokio::process::Command::new("loginctl")
             .arg("unlock-session")
@@ -441,14 +463,16 @@ impl Coordinator {
         match result {
             Ok(output) if output.status.success() => {
                 info!("Screen unlocked via loginctl (session {})", session_id);
-                self.set_pre_auth(
-                    Duration::from_secs(immurok_common::protocol::PRE_AUTH_DURATION_SECS),
-                    UNLOCK_FOLLOWUP_SERVICES,
-                )
-                .await;
+                true
             }
-            Ok(output) => warn!("loginctl unlock-session failed: {:?}", output.status),
-            Err(e) => warn!("Failed to run loginctl: {}", e),
+            Ok(output) => {
+                warn!("loginctl unlock-session failed: {:?}", output.status);
+                false
+            }
+            Err(e) => {
+                warn!("Failed to run loginctl: {}", e);
+                false
+            }
         }
     }
 
