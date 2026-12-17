@@ -4,7 +4,7 @@ name: Release
 # 手动 dry run（Actions → Release → Run workflow）：只构建 + 验证，产物作 artifact，不发 Release。
 #
 # 一次构建（debian:12，glibc 2.36 是目标里最老的）→ nfpm 出 deb / rpm / archlinux
-# → 在四个发行版容器里真实安装验证 → 挂 Release。
+# → 在五个发行版容器里真实安装验证 → 挂 Release。
 # 设计稿：docs/superpowers/specs/2026-09-21-linux-packaging-design.md
 on:
   push:
@@ -112,7 +112,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-        image: ['debian:12', 'ubuntu:24.04', 'fedora:43', 'archlinux:latest']
+        image: ['debian:12', 'ubuntu:24.04', 'fedora:43', 'opensuse/tumbleweed', 'archlinux:latest']
         exclude:
           # 官方 archlinux 镜像只有 x86_64（Arch Linux ARM 是另一个项目）
           - arch: arm64
@@ -120,6 +120,10 @@ jobs:
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     container: ${{ matrix.image }}
     steps:
+      # The Tumbleweed image has no tar/gzip, which the JS actions may need.
+      - name: Tools for actions
+        if: matrix.image == 'opensuse/tumbleweed'
+        run: zypper --non-interactive install tar gzip
       - uses: actions/download-artifact@v7
         with:
           name: packages-${{ matrix.arch }}

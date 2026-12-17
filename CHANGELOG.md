@@ -64,6 +64,9 @@ module) are documented here. Versions follow the workspace crate version.
   seconds (app-linux-rs#41).
 - Debian/Ubuntu package: depends on `dbus-system-bus | dbus`, so it installs
   on Ubuntu 26.10, which ships dbus-broker (app-linux-rs#34).
+- openSUSE Tumbleweed: the rpm could not be installed there because some
+  dependencies go by other names than on Fedora. The same rpm now resolves on
+  both, and the release build installs and removes it on Tumbleweed.
 - The polkit policy's vendor URL pointed at an old repository.
 
 ## 0.9.5-beta — 2026-12-13

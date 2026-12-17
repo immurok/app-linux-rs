@@ -90,9 +90,13 @@ overrides:
       # dbus-system-bus; older releases have just the dbus package (#34).
       - dbus-system-bus | dbus
   rpm:
+    # One rpm for Fedora and openSUSE. Where the two name a package
+    # differently, depend on the soname or file, or use a boolean dependency.
     depends:
       - python3
-      - python3-dbus-fast
+      # Fedora / openSUSE spelling. Not python3dist(dbus-fast): on openSUSE the
+      # python314 flavour provides that too, and /usr/bin/python3 is 3.13.
+      - (python3-dbus-fast or python3-dbus_fast)
       - python3-gobject
       # Owns cairo-1.0.typelib, which Gtk-4.0.typelib depends on. Since
       # pygobject 3.54 (Fedora 43 updates) python3-gobject-base links
@@ -100,11 +104,18 @@ overrides:
       - gobject-introspection
       - gtk4
       - libadwaita
+      # openSUSE splits the typelibs immurok-auth-dialog imports out of the
+      # library packages. No-ops on Fedora, which has no lib*-N packages.
+      - (typelib-1_0-Gtk-4_0 if libgtk-4-1)
+      - (typelib-1_0-Adw-1 if libadwaita-1-0)
       - dbus-libs
-      - systemd-libs
+      # systemd-libs on Fedora, libsystemd0 on openSUSE
+      - libsystemd.so.0()(64bit)
       - pam
       - bluez
       - polkit
+      # in polkit on Fedora, a separate package on openSUSE
+      - /usr/bin/pkexec
       - libnotify
       - systemd
   archlinux:

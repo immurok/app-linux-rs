@@ -39,6 +39,14 @@ case "$ID" in
         dnf install -y -q "$PKG"
         REMOVE="dnf remove -y -q immurok"
         ;;
+    opensuse-*)
+        PKG=$(ls "$DIST"/immurok-*."$RPM_ARCH".rpm 2>/dev/null | head -1)
+        [ -n "$PKG" ] || fail "no matching package for $ID/$(uname -m) in $DIST"
+        PAM_DIR=/usr/lib64/security
+        zypper --non-interactive --gpg-auto-import-keys refresh >/dev/null
+        zypper --non-interactive install --no-recommends --allow-unsigned-rpm "$PKG"
+        REMOVE="zypper --non-interactive remove immurok"
+        ;;
     arch)
         PKG=$(ls "$DIST"/immurok-*-"$RPM_ARCH".pkg.tar.zst 2>/dev/null | head -1)
         [ -n "$PKG" ] || fail "no matching package for $ID/$(uname -m) in $DIST"
@@ -89,6 +97,8 @@ fi
 python3 -c 'import dbus_fast, gi' || fail "python runtime deps (dbus_fast / gi)"
 python3 -c 'import gi; gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1"); from gi.repository import Gtk, Adw' \
     || fail "Gtk4 / Adw typelibs"
+command -v pkexec >/dev/null || fail "pkexec missing"
+command -v notify-send >/dev/null || fail "notify-send missing"
 ok "binaries run, python deps import"
 
 systemd-analyze verify /usr/lib/systemd/system/immurok-daemon.service || fail "systemd-analyze verify (system unit)"

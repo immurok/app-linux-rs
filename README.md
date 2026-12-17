@@ -9,12 +9,13 @@ KDE.
 
 ## Install
 
-Packages for Debian/Ubuntu, Fedora and Arch (amd64 and arm64) are attached to every
+Packages for Debian/Ubuntu, Fedora, openSUSE Tumbleweed and Arch (amd64 and arm64) are attached to every
 [release](https://github.com/immurok/app-linux-rs/releases):
 
 ```bash
 sudo apt install ./immurok_<version>-1_amd64.deb        # Debian / Ubuntu
 sudo dnf install ./immurok-<version>-1.x86_64.rpm       # Fedora
+sudo zypper install --allow-unsigned-rpm ./immurok-<version>-1.x86_64.rpm   # openSUSE Tumbleweed
 sudo pacman -U immurok-<version>-1-x86_64.pkg.tar.zst   # Arch
 ```
 
