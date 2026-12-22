@@ -220,6 +220,16 @@ impl AuthCaller {
         self != AuthCaller::User
     }
 
+    /// Whether to put the sensor into active wait for this caller.
+    ///
+    /// A locker keeps a request open for as long as the screen is locked, and
+    /// has no tty to cancel from, so arming would keep the sensor scanning and
+    /// the LED blinking the whole time. The device reports a touch on its own
+    /// (0x21), which approves the pending request just the same.
+    fn arms_sensor(self) -> bool {
+        self != AuthCaller::User
+    }
+
     /// Whether approving this caller may arm the polkit/login follow-up window.
     fn may_arm_followup(self) -> bool {
         self == AuthCaller::Root
@@ -953,7 +963,17 @@ async fn handle_auth(
         return Response::Error("BUSY".into());
     }
 
-    let auth_fut = coord.ble_auth_request();
+    let arm_sensor = caller.arms_sensor();
+    let auth_fut = async {
+        if arm_sensor {
+            coord.ble_auth_request().await
+        } else {
+            // Nothing on the device times this wait out, and it holds the only
+            // pending slot, so a stuck client must not keep it forever.
+            tokio::time::sleep(Duration::from_secs(protocol::IDLE_AUTH_TIMEOUT_SECS)).await;
+            Ok(false)
+        }
+    };
     let pending_fut = pending_rx;
 
     // Monitor PAM socket for disconnect — if the user cancels (Ctrl+C
@@ -961,7 +981,8 @@ async fn handle_auth(
     // to stop the device's green LED immediately.
     let mut disconnect_buf = [0u8; 1];
     let result = tokio::select! {
-        // Path A: BLE AUTH_REQUEST completed (device-side fingerprint)
+        // Path A: BLE AUTH_REQUEST completed (device-side fingerprint), or the
+        // idle wait ran out
         ble_result = auth_fut => {
             match ble_result {
                 Ok(true) => {
@@ -1002,18 +1023,16 @@ async fn handle_auth(
             // AUTH timeout). auth_dialog_cancel wakes the parked wait, which
             // writes GATE_CANCEL straight to the device to stop the LED now.
             match r {
-                Ok(0) | Err(_) => {
-                    info!("AUTH cancelled: PAM socket closed");
-                    coord.auth_dialog_cancel.notify_one();
-                    AuthResult::Denied
-                }
-                Ok(_) => {
-                    // Unexpected data — treat as cancel
-                    info!("AUTH cancelled: unexpected data on PAM socket");
-                    coord.auth_dialog_cancel.notify_one();
-                    AuthResult::Denied
-                }
+                Ok(0) | Err(_) => info!("AUTH cancelled: PAM socket closed"),
+                // Unexpected data — treat as cancel
+                Ok(_) => info!("AUTH cancelled: unexpected data on PAM socket"),
             }
+            // With the sensor idle nothing is parked, and the stored permit
+            // would cancel the next real AuthRequest instead.
+            if arm_sensor {
+                coord.auth_dialog_cancel.notify_one();
+            }
+            AuthResult::Denied
         }
     };
 
@@ -2517,6 +2536,101 @@ mod request_line_tests {
         assert!(!is_auth_enabled(&screen_only, AuthCaller::Polkitd, "polkit-1"));
     }
 
+    /// A user handle_auth accepts: the recorded owner when there is one.
+    fn owner_name() -> String {
+        let uid = crate::session::owner_uid().unwrap_or_else(|| unsafe { libc::getuid() });
+        unsafe {
+            let pw = libc::getpwuid(uid);
+            assert!(!pw.is_null());
+            std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned()
+        }
+    }
+
+    /// A coordinator that looks connected, verified and paired.
+    async fn ready_coordinator() -> (
+        Arc<Coordinator>,
+        tokio::sync::mpsc::Receiver<crate::coordinator::BleCommand>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let coord = Coordinator::new(tx, std::path::PathBuf::from("/tmp/immurok-test"));
+        coord.is_connected.store(true, Ordering::Relaxed);
+        coord.is_device_verified.store(true, Ordering::Relaxed);
+        *coord.pairing.write().await = Some(immurok_common::types::PairingData {
+            device_uuid: String::new(),
+            shared_key: [0; 32],
+            paired_at: String::new(),
+        });
+        (coord, rx)
+    }
+
+    /// Run a normal user's AUTH until it is waiting for a touch.
+    async fn waiting_user_auth(
+        coord: &Arc<Coordinator>,
+    ) -> (tokio::task::JoinHandle<Response>, UnixStream) {
+        let (mut stream, peer) = UnixStream::pair().unwrap();
+        let (c, user) = (coord.clone(), owner_name());
+        let task = tokio::spawn(async move {
+            handle_auth(&c, AuthCaller::User, &user, "hyprlock", &mut stream).await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished());
+        (task, peer)
+    }
+
+    #[tokio::test]
+    async fn normal_user_auth_is_approved_by_a_touch_without_arming_the_sensor() {
+        let (coord, mut ble) = ready_coordinator().await;
+        let (task, _peer) = waiting_user_auth(&coord).await;
+        assert!(ble.try_recv().is_err(), "no BLE command may be sent");
+        coord.on_fp_match(1).await;
+        assert!(matches!(task.await.unwrap(), Response::Ok(ref m) if m == "AUTHENTICATED"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_normal_user_auth_does_not_cancel_the_next_one() {
+        let (coord, _ble) = ready_coordinator().await;
+        let (task, peer) = waiting_user_auth(&coord).await;
+        drop(peer);
+        assert!(matches!(task.await.unwrap(), Response::Deny(_)));
+        let leaked = tokio::time::timeout(
+            Duration::from_millis(50),
+            coord.auth_dialog_cancel.notified(),
+        )
+        .await;
+        assert!(leaked.is_err(), "no cancel may be left behind");
+        // The slot is free again.
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert!(coord.try_set_pending_pam(tx, false).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn untouched_normal_user_auth_gives_the_slot_back() {
+        let (coord, _ble) = ready_coordinator().await;
+        let start = tokio::time::Instant::now();
+        let (task, _peer) = waiting_user_auth(&coord).await;
+        assert!(matches!(task.await.unwrap(), Response::Deny(_)));
+        assert!(start.elapsed() >= Duration::from_secs(protocol::IDLE_AUTH_TIMEOUT_SECS));
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert!(coord.try_set_pending_pam(tx, false).await);
+    }
+
+    #[tokio::test]
+    async fn root_auth_still_arms_the_sensor() {
+        let (coord, mut ble) = ready_coordinator().await;
+        let (mut stream, _peer) = UnixStream::pair().unwrap();
+        let (c, user) = (coord.clone(), owner_name());
+        let task = tokio::spawn(async move {
+            handle_auth(&c, AuthCaller::Root, &user, "sudo", &mut stream).await
+        });
+        match ble.recv().await {
+            Some(crate::coordinator::BleCommand::AuthRequest { reply }) => {
+                reply.send(Ok(true)).unwrap();
+            }
+            _ => panic!("expected an AUTH_REQUEST"),
+        }
+        assert!(matches!(task.await.unwrap(), Response::Ok(_)));
+    }
+
     /// An open pre-auth window approves root's polkit request, but not a
     /// normal user's claiming the same service name.
     #[tokio::test]
@@ -2524,13 +2638,7 @@ mod request_line_tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let coord = Coordinator::new(tx, std::path::PathBuf::from("/tmp/immurok-test"));
         coord.set_pre_auth(Duration::from_secs(60), &["polkit-1"]).await;
-        // handle_auth insists on the recorded owner when there is one.
-        let uid = crate::session::owner_uid().unwrap_or_else(|| unsafe { libc::getuid() });
-        let user = unsafe {
-            let pw = libc::getpwuid(uid);
-            assert!(!pw.is_null());
-            std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned()
-        };
+        let user = owner_name();
         let (mut stream, _peer) = UnixStream::pair().unwrap();
 
         let root = handle_auth(&coord, AuthCaller::Root, &user, "polkit-1", &mut stream).await;
