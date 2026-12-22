@@ -199,6 +199,9 @@ pub const BLE_RESUME_BURST_INTERVAL_SECS: u64 = 2;
 pub const BLE_RESUME_BURST_ATTEMPTS: u32 = 15;
 pub const BLE_FP_GATE_TIMEOUT_SECS: u64 = 30;
 pub const BLE_AUTH_TIMEOUT_SECS: u64 = 30;
+// Cap on an AUTH that waits for a touch with the sensor idle (screen lockers).
+// Just above pam_immurok's 40s default, so the module normally gives up first.
+pub const IDLE_AUTH_TIMEOUT_SECS: u64 = 45;
 // 30s 等按钮 + 2×2s ECC + 余量
 pub const BLE_PAIR_BUTTON_TIMEOUT_SECS: u64 = 35;
 // After the button press the device first waits for the host to grant a longer
