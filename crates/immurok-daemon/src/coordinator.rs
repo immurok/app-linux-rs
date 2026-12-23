@@ -36,11 +36,13 @@ pub enum KeyCacheUpdate {
 #[derive(Debug)]
 pub enum BleCommand {
     SendCommand {
+        generation: usize,
         cmd: u8,
         payload: Vec<u8>,
         reply: tokio::sync::oneshot::Sender<BleResult>,
     },
     SendFpGated {
+        generation: usize,
         cmd: u8,
         payload: Vec<u8>,
         reply: tokio::sync::oneshot::Sender<BleResult>,
@@ -547,9 +549,11 @@ impl Coordinator {
 
     /// Send a BLE command via the channel
     pub async fn ble_send(&self, cmd: u8, payload: Vec<u8>) -> BleResult {
+        let generation = self.ble_generation.load(Ordering::Acquire);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.ble_cmd_tx
             .send(BleCommand::SendCommand {
+                generation,
                 cmd,
                 payload,
                 reply: tx,
@@ -572,9 +576,11 @@ impl Coordinator {
 
     /// Send an FP-gated BLE command (device prompts for fingerprint before executing)
     pub async fn ble_send_fp_gated(&self, cmd: u8, payload: Vec<u8>) -> BleResult {
+        let generation = self.ble_generation.load(Ordering::Acquire);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.ble_cmd_tx
             .send(BleCommand::SendFpGated {
+                generation,
                 cmd,
                 payload,
                 reply: tx,

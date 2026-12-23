@@ -674,6 +674,9 @@ impl FingerprintsPage {
                 this.set_busy(false);
                 return;
             };
+            // A different revision can include a replacement template in the
+            // same slot. Only carry input forward from the revision we expect.
+            let review_required = snapshot.status.revision != revision;
             this.slots.set(FpSlots { bitmap: snapshot.status.enrolled });
             this.routes.replace(Some(snapshot));
             this.populate();
@@ -684,18 +687,25 @@ impl FingerprintsPage {
                 let Some(route) = routes.as_ref().and_then(|map| map.fingers[usize::from(slot)].as_ref()) else {
                     continue;
                 };
-                let Some(editor) = editors.iter().find(|editor| editor.slot == slot) else {
-                    continue;
-                };
                 if let Some(name) = name {
                     if route.name == name { saved += 1; }
-                    else { editor.name.set_text(&name); }
+                    else if !review_required {
+                        if let Some(editor) = editors.iter().find(|editor| editor.slot == slot) {
+                            editor.name.set_text(&name);
+                        }
+                    }
                 } else if let Some(host) = host {
                     if route.host == host { saved += 1; }
-                    else { editor.host.set_selected(u32::from(host)); }
+                    else if !review_required {
+                        if let Some(editor) = editors.iter().find(|editor| editor.slot == slot) {
+                            editor.host.set_selected(u32::from(host));
+                        }
+                    }
                 }
             }
-            if saved == total {
+            if review_required {
+                this.toast(&format!("Verified {saved} of {total} edits on the device. Review the current settings before editing again."));
+            } else if saved == total {
                 this.toast("Changes saved on the device.");
             } else if let Some(error) = failure {
                 this.toast(&format!("Verified {saved} of {total} edits on the device. {}", glib::markup_escape_text(&error)));

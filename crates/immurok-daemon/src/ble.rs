@@ -2416,6 +2416,12 @@ async fn do_auth_request(
 
 // ── BLE command handler ─────────────────────────────────────────────────────
 
+fn request_in_current_session<T>(
+    requested: usize, current: usize, reply: &oneshot::Sender<T>,
+) -> bool {
+    requested == current && !reply.is_closed()
+}
+
 async fn handle_ble_command(
     cmd: BleCommand,
     helper: &mut HelperIO,
@@ -2423,8 +2429,13 @@ async fn handle_ble_command(
     coordinator: &Arc<Coordinator>,
     notify_rx: &mut mpsc::Receiver<Vec<u8>>,
 ) {
+    let current = coordinator.ble_generation.load(Ordering::Acquire);
     match cmd {
-        BleCommand::SendCommand { cmd: c, payload, reply } => {
+        BleCommand::SendCommand { generation, cmd: c, payload, reply } => {
+            if !request_in_current_session(generation, current, &reply) {
+                let _ = reply.send(Err("BLE connection changed".into()));
+                return;
+            }
             let result = send_command_inner(helper, state, coordinator, notify_rx, c, &payload, BLE_COMMAND_TIMEOUT_SECS).await;
             if c == CMD_GATE_CANCEL && result.is_err() {
                 helper.reset_required = true;
@@ -2434,12 +2445,16 @@ async fn handle_ble_command(
                 Err(e) => Err(e),
             });
         }
-        BleCommand::SendFpGated { cmd: c, payload, reply } => {
+        BleCommand::SendFpGated { generation, cmd: c, payload, reply } => {
+            if !request_in_current_session(generation, current, &reply) {
+                let _ = reply.send(Err("BLE connection changed".into()));
+                return;
+            }
             let result = send_fp_gated_inner(helper, state, coordinator, notify_rx, c, &payload).await;
             let _ = reply.send(result);
         }
         BleCommand::RoutingWrite { generation, payload, mut reply } => {
-            let result = if generation == coordinator.ble_generation.load(Ordering::Acquire) &&
+            let result = if request_in_current_session(generation, current, &reply) &&
                 coordinator.challenge_verified.load(Ordering::Relaxed) {
                 send_routing_write(helper, state, coordinator, notify_rx, &payload, &mut reply).await
             } else {
@@ -2460,7 +2475,7 @@ async fn handle_ble_command(
             let _ = reply.send(result);
         }
         BleCommand::AuthRequest { generation, reply } => {
-            let result = if !reply.is_closed() && generation == coordinator.ble_generation.load(Ordering::Acquire) {
+            let result = if request_in_current_session(generation, current, &reply) {
                 do_auth_request(helper, state, coordinator, notify_rx).await
             } else {
                 Ok(false)
@@ -2558,6 +2573,15 @@ fn find_helper_script() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn queue_dispatch_requires_a_live_request_in_the_current_session() {
+        let (reply, requester) = tokio::sync::oneshot::channel::<()>();
+        assert!(super::request_in_current_session(7, 7, &reply));
+        assert!(!super::request_in_current_session(7, 8, &reply));
+        drop(requester);
+        assert!(!super::request_in_current_session(7, 7, &reply));
+    }
+
     use super::{classify_session_end, is_challenge_not_paired, is_link_lost_error, LinkVerdict};
     use immurok_common::protocol::{CMD_CHALLENGE, RSP_OK};
 
