@@ -153,6 +153,7 @@ pub struct HostsGroup {
     connected: Cell<bool>,
     slots: Cell<Option<HostSlots>>,
     routing: Cell<Option<RoutingStatus>>,
+    routing_unavailable: Cell<bool>,
     busy: Cell<bool>,
     simple_pending: Cell<Option<Action>>,
 }
@@ -203,6 +204,7 @@ impl HostsGroup {
             connected: Cell::new(false),
             slots: Cell::new(None),
             routing: Cell::new(None),
+            routing_unavailable: Cell::new(false),
             busy: Cell::new(false),
             simple_pending: Cell::new(None),
         });
@@ -251,11 +253,12 @@ impl HostsGroup {
 
     /// Feed the Dashboard's poll result. Skipped while an operation is
     /// running so a tick cannot stomp the buttons mid-flight.
-    pub fn apply(&self, status: &DeviceStatus, paired: bool, slots: Option<HostSlots>, routing: Option<RoutingStatus>) {
+    pub fn apply(&self, status: &DeviceStatus, paired: bool, slots: Option<HostSlots>, routing: Result<Option<RoutingStatus>, String>) {
         self.paired.set(paired);
         self.connected.set(status.connected);
         self.slots.set(slots);
-        self.routing.set(routing);
+        self.routing_unavailable.set(routing.is_err());
+        self.routing.set(routing.ok().flatten());
         if self.busy.get() {
             return;
         }
@@ -297,6 +300,10 @@ impl HostsGroup {
                 "Device not connected. Link status will appear once connected.",
                 paired.then_some(Action::Unpair),
             );
+            return;
+        }
+        if self.routing_unavailable.get() {
+            simple_mode("Fingerprint assignment status is temporarily unavailable.", None);
             return;
         }
         let Some(slots) = slots else {
@@ -401,21 +408,43 @@ impl HostsGroup {
         let Some(status) = self.routing.get() else { return; };
         let (title, message) = match action {
             Action::AddPc(_) => ("Add another PC", "Open a short linking window. Open immurok on the new PC and choose Link This Computer."),
-            Action::Restore(_) => ("Restore unlock assignments", "Give this PC the unlock assignments that were previously saved for this host slot."),
+            Action::Restore(_) => ("Restore unlock assignments", ""),
             Action::ManagedUnlink(_) => ("Unlink PC", "This PC will stop receiving unlock events. Its routes will stay dormant."),
             _ => return,
         };
-        if !confirm(win, title, message, "Continue").await { return; }
         self.set_busy(true);
-        let result = gate_dialog::run(win, title, "Touch an enrolled finger on the device to confirm.", move || {
+        let mut revision = status.revision;
+        let message = if matches!(action, Action::Restore(_)) {
+            let Some(Ok(Some(snapshot))) = run_blocking(fp_routing::snapshot).await else {
+                self.toast("Could not load the assignments to restore. Try again.");
+                self.set_busy(false);
+                return;
+            };
+            revision = snapshot.status.revision;
+            let names: Vec<_> = snapshot.fingers.iter().enumerate().filter_map(|(slot, route)| {
+                let route = route.as_ref().filter(|route| route.host == n)?;
+                Some(if route.name.is_empty() { format!("Finger {}", slot + 1) } else { route.name.clone() })
+            }).collect();
+            let names = if names.is_empty() { "None".to_owned() } else { names.join(", ") };
+            format!("Restore the saved unlock assignments for PC {n}?\n\nAffected fingerprints: {names}")
+        } else {
+            message.to_owned()
+        };
+        if !confirm(win, title, &message, "Continue").await {
+            self.set_busy(false);
+            return;
+        }
+        let cancel = fp_routing::SaveCancellation::default();
+        let request = cancel.clone();
+        let result = gate_dialog::run_with_cancel(win, title, "Touch an enrolled finger on the device to confirm.", move || {
             let change = match action {
                 Action::AddPc(_) => Change::Add(n),
                 Action::Restore(_) => Change::Restore(n),
                 Action::ManagedUnlink(_) => Change::Unlink(n),
                 _ => unreachable!(),
             };
-            fp_routing::save(status.revision, change)
-        }).await;
+            fp_routing::save_cancellable(revision, change, &request)
+        }, move || cancel.cancel()).await;
         if let Some(result) = result {
             match result {
                 Ok(()) if matches!(action, Action::AddPc(_)) => self.toast("Linking window opened. Continue on the new PC."),

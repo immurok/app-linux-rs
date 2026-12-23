@@ -2,6 +2,7 @@
 
 pub const READ: u8 = 0x50;
 pub const WRITE: u8 = 0x51;
+pub const MANAGEMENT_CANCEL: u8 = 0x53;
 pub const CAPS: u8 = 0xff;
 pub const FINGERS: u8 = 5;
 pub const MAX_NAME_BYTES: usize = 24;
@@ -33,11 +34,12 @@ pub struct FingerRoute {
 impl FingerRoute {
     pub fn parse(data: &[u8]) -> Option<Self> {
         let [lo, hi, host, len, name @ ..] = data else { return None };
-        if *host > 2 || usize::from(*len) != name.len() || !valid_name(name) {
+        if *host > 2 || usize::from(*len) != name.len() || name.len() > MAX_NAME_BYTES {
             return None;
         }
+        let name = std::str::from_utf8(name).ok()?;
         Some(Self { revision: u16::from_le_bytes([*lo, *hi]), host: *host,
-            name: std::str::from_utf8(name).ok()?.to_owned() })
+            name: name.chars().filter(|character| !character.is_control()).collect() })
     }
 }
 
@@ -67,10 +69,14 @@ mod tests {
         assert!(!valid_write(&[7, 0, 0, 5, 1]));
         assert!(valid_write(&[7, 0, 1, 4]));
         assert!(!valid_write(&[7, 0, 1, 4, b'\n']));
+        assert!(!valid_write(&[7, 0, 1, 4, 0xc2, 0x85]));
+        assert!(valid_name("é".repeat(12).as_bytes()));
+        assert!(!valid_name("é".repeat(13).as_bytes()));
         assert!(valid_write(&[7, 0, 2, 2]));
         assert!(!valid_write(&[7, 0, 2, 0]));
         assert_eq!(FingerRoute::parse(&[7, 0, 2, 1, b'A']).unwrap().name, "A");
         assert!(FingerRoute::parse(&[7, 0, 2, 2, b'A']).is_none());
+        assert_eq!(FingerRoute::parse(&[7, 0, 2, 3, b'A', 0xc2, 0x85]).unwrap().name, "A");
         assert_eq!(RoutingStatus::parse(&[7, 0, 3, 2, 1]).unwrap().dormant, 2);
     }
 }

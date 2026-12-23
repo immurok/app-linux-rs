@@ -45,6 +45,11 @@ pub enum BleCommand {
         payload: Vec<u8>,
         reply: tokio::sync::oneshot::Sender<BleResult>,
     },
+    RoutingWrite {
+        generation: usize,
+        payload: Vec<u8>,
+        reply: tokio::sync::oneshot::Sender<BleResult>,
+    },
     Pair {
         reply: tokio::sync::oneshot::Sender<BleResult>,
     },
@@ -57,6 +62,7 @@ pub enum BleCommand {
     },
     /// AUTH_REQUEST: send 0x33, get WAIT_FP, wait for [00] success via auth_pending.
     AuthRequest {
+        generation: usize,
         reply: tokio::sync::oneshot::Sender<Result<bool, String>>,
     },
     OtaWriteRead {
@@ -140,6 +146,7 @@ pub struct Coordinator {
     /// GATT session up: helper READY, commands can be sent. What `STATUS`
     /// reports as `connected`.
     pub is_connected: AtomicBool,
+    pub ble_generation: AtomicUsize,
     /// BlueZ shows the device connected with services resolved, but the
     /// session (`is_connected`) is not up yet — helper starting, or a failed
     /// attempt being retried. Lets UIs say "Bluetooth connected, device
@@ -266,6 +273,7 @@ impl Coordinator {
             device_reports_unpaired: AtomicBool::new(false),
             challenge_verified: AtomicBool::new(false),
             is_connected: AtomicBool::new(false),
+            ble_generation: AtomicUsize::new(0),
             link_up: AtomicBool::new(false),
             screen_locked: AtomicBool::new(false),
             fp_bitmap_stale: AtomicBool::new(false),
@@ -576,11 +584,21 @@ impl Coordinator {
         rx.await.map_err(|_| "BLE reply dropped".to_string())?
     }
 
-    /// Send AUTH_REQUEST and wait for fingerprint result (handles [00] directly).
+    /// Send AUTH_REQUEST and wait for a fresh fingerprint result.
     pub async fn ble_auth_request(&self) -> Result<bool, String> {
+        let generation = self.ble_generation.load(Ordering::Acquire);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.ble_cmd_tx
-            .send(BleCommand::AuthRequest { reply: tx })
+            .send(BleCommand::AuthRequest { generation, reply: tx })
+            .await
+            .map_err(|_| "BLE channel closed".to_string())?;
+        rx.await.map_err(|_| "BLE reply dropped".to_string())?
+    }
+
+    pub async fn ble_routing_write(&self, generation: usize, payload: Vec<u8>) -> BleResult {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.ble_cmd_tx
+            .send(BleCommand::RoutingWrite { generation, payload, reply })
             .await
             .map_err(|_| "BLE channel closed".to_string())?;
         rx.await.map_err(|_| "BLE reply dropped".to_string())?

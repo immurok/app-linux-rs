@@ -1320,10 +1320,10 @@ async fn handle_routing_read(coord: &Coordinator, stream: &UnixStream, finger: u
 
 async fn handle_routing_write(coord: &Arc<Coordinator>, stream: &mut UnixStream, hex: &str) -> Response {
     use immurok_common::fp_routing as routing;
+    let generation = coord.ble_generation.load(Ordering::Acquire);
     if let Err(error) = routing_authorized(coord, stream).await { return error; }
     let Ok(data) = hex::decode(hex) else { return Response::Error("INVALID_FORMAT".into()); };
     if !routing::valid_write(&data) { return Response::Error("INVALID_FORMAT".into()); }
-    let gated = data[2] != 1;
     let own_clear = if data[2] == 4 {
         match query_slot_status(coord).await {
             Ok(SlotStatus::Supported { active, .. }) => active == data[3],
@@ -1331,16 +1331,10 @@ async fn handle_routing_write(coord: &Arc<Coordinator>, stream: &mut UnixStream,
         }
     } else { false };
     let mut probe = [0u8; 1];
-    let result = if gated {
-        tokio::select! {
-            r = coord.ble_send_fp_gated(routing::WRITE, data) => r,
-            _ = stream.read(&mut probe) => {
-                coord.cancel_active_gate();
-                return Response::Error("CANCELLED".into());
-            }
-        }
-    } else {
-        coord.ble_send(routing::WRITE, data).await
+    let result = tokio::select! {
+        biased;
+        _ = stream.read(&mut probe) => return Response::Error("CANCELLED".into()),
+        result = coord.ble_routing_write(generation, data) => result,
     };
     match result {
         Ok((0, _)) => {
@@ -1389,12 +1383,9 @@ async fn handle_slot_status(coord: &Arc<Coordinator>) -> Response {
 /// Clear this host's own slot.
 ///
 /// The device answers `[0x3C][status]` and then reboots ~50 ms later on
-/// success, so the answer frequently dies with the link — and by then the
-/// slot on the device is already gone. Local pairing data is therefore
-/// dropped on confirmed clear, on a lost/garbled answer, and on a link
-/// error: re-pairing once too often costs far less than the split state
-/// where this host still believes it is paired while the device slot is
-/// empty (the user then sees "unpair does nothing").
+/// success. A lost reply counts as an unconfirmed clear only when the
+/// legacy link actually went down. Keep the key on malformed replies and
+/// timeouts on a live link.
 ///
 /// The one case that must NOT drop local pairing is an explicit refusal
 /// (`[0x3C][non-zero other than 0xF2]`): the device did not reboot, the slot
@@ -1411,6 +1402,7 @@ async fn handle_slot_status(coord: &Arc<Coordinator>) -> Response {
 /// device changes in this case, so dropping the now-unusable local record is
 /// both safe and the only way out.
 async fn clear_own_slot(coord: &Arc<Coordinator>, target: Option<u8>) -> Response {
+    let generation = coord.ble_generation.load(Ordering::Acquire);
     let payload = target.map(|s| vec![s]).unwrap_or_default();
     match coord.ble_send(protocol::CMD_SLOT_CLEAR, payload).await {
         Ok((first, rest)) => match dual_host::classify_slot_clear_ack(first, &rest) {
@@ -1433,15 +1425,18 @@ async fn clear_own_slot(coord: &Arc<Coordinator>, target: Option<u8>) -> Respons
             }
             SlotClearAck::Unrecognised => {
                 warn!("SLOT_CLEAR (own): unexpected response 0x{:02x} {:?}", first, rest);
-                clear_local_pairing(coord).await;
-                Response::Ok("CLEARED_UNCONFIRMED".into())
+                Response::Error("SLOT_CLEAR_UNCONFIRMED".into())
             }
         },
         Err(e) => {
-            // Expected on the happy path: the reboot takes the answer with it.
-            info!("SLOT_CLEAR (own): no answer ({}) — device most likely rebooted after clearing", e);
-            clear_local_pairing(coord).await;
-            Response::Ok("CLEARED_UNCONFIRMED".into())
+            if !coord.is_connected.load(Ordering::Relaxed) ||
+                generation != coord.ble_generation.load(Ordering::Acquire) ||
+                e.contains("Not connected") {
+                clear_local_pairing(coord).await;
+                Response::Ok("CLEARED_UNCONFIRMED".into())
+            } else {
+                Response::Error(format!("SLOT_CLEAR_UNCONFIRMED:{e}"))
+            }
         }
     }
 }
@@ -1463,6 +1458,16 @@ async fn handle_slot_clear(coord: &Arc<Coordinator>, slot: Option<u8>) -> Respon
             }
             Some(_) => Response::Error("NOT_CONNECTED".into()),
         };
+    }
+
+    use immurok_common::fp_routing as routing;
+    match coord.ble_send(routing::READ, vec![routing::CAPS]).await {
+        Ok((0xff, rest)) if rest.is_empty() => {}
+        Ok((routing::READ, rest)) if rest == [protocol::RSP_ERR_NOT_PAIRED] => {}
+        Ok((0, body)) if routing::RoutingStatus::parse(&body).is_some() => {
+            return Response::Error("USE_MANAGED_UNLINK".into());
+        }
+        _ => return Response::Error("ROUTING_STATUS_UNAVAILABLE".into()),
     }
 
     // Only query the device when a target was named — a bare clear is

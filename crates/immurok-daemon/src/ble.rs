@@ -272,6 +272,7 @@ struct HelperIO {
     /// vanished without a Connected=false signal left the daemon "connected"
     /// forever, every write failing, no reconnect ever attempted.
     link_lost: Option<String>,
+    reset_required: bool,
 }
 
 /// BlueZ error texts that mean the device is no longer reachable on this
@@ -287,6 +288,13 @@ fn is_link_lost_error(msg: &str) -> bool {
 }
 
 impl HelperIO {
+    async fn cancel_legacy_gate(&mut self) {
+        // Legacy cancellation and gate completion use indistinguishable replies.
+        // Retire the link before the worker can install another response waiter.
+        self.reset_required = true;
+        let _ = self.cmd_write(&[CMD_GATE_CANCEL, 0]).await;
+    }
+
     /// Write a byte slice to the CMD characteristic via the helper.
     async fn cmd_write(&mut self, data: &[u8]) -> Result<(), String> {
         let line = format!("CMD_WRITE:{}\n", hex::encode(data));
@@ -874,6 +882,7 @@ async fn connect_and_serve(
         stdin: child_stdin,
         response_rx,
         link_lost: None,
+        reset_required: false,
     };
 
     // 等 helper 就绪再往下走。等不到就结束会话，让外层重连 —— 总比对着一个
@@ -890,6 +899,7 @@ async fn connect_and_serve(
         }
     }
 
+    coordinator.ble_generation.fetch_add(1, Ordering::Release);
     coordinator.is_connected.store(true, Ordering::Relaxed);
     coordinator.is_device_verified.store(false, Ordering::Relaxed);
     coordinator.challenge_verified.store(false, Ordering::Relaxed);
@@ -1062,6 +1072,28 @@ async fn connect_and_serve(
 
     // Main serve loop
     loop {
+        if helper.reset_required {
+            coordinator.is_connected.store(false, Ordering::Relaxed);
+            coordinator.challenge_verified.store(false, Ordering::Relaxed);
+            abort_pending(&mut state);
+            helper.quit().await;
+            let bus = zbus::Connection::system().await?;
+            let device = zbus::Proxy::new(&bus, "org.bluez", device_path.as_str(), "org.bluez.Device1").await?;
+            loop {
+                let result = tokio::time::timeout(
+                    Duration::from_secs(2), device.call::<_, _, ()>("Disconnect", &()),
+                ).await;
+                if matches!(result, Ok(Ok(()))) ||
+                    matches!(device.get_property::<bool>("Connected").await, Ok(false)) {
+                    break;
+                }
+                if matches!(&result, Ok(Err(e)) if is_link_lost_error(&e.to_string())) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            return Err("BLE transaction cancelled; link reset".into());
+        }
         // A write inside the previous iteration found the link gone. End
         // the session here rather than waiting for a DISCONNECT that may
         // never come (the device object can disappear without one).
@@ -1120,6 +1152,9 @@ async fn route_notification(
     let len = data.len();
     if len == 0 { return; }
     let first = data[0];
+    if matches!(data, [immurok_common::fp_routing::MANAGEMENT_CANCEL, _]) {
+        return;
+    }
 
     // debug, not info: frames carry secrets (KEY_READ replies, OTP codes).
     // Only `--debug` turns this on.
@@ -1750,6 +1785,21 @@ async fn send_command_inner(
     payload: &[u8],
     timeout_secs: u64,
 ) -> Result<Vec<u8>, String> {
+    send_command_with_cancel(
+        helper, state, coordinator, notify_rx, cmd, payload, timeout_secs, None,
+    ).await
+}
+
+async fn send_command_with_cancel(
+    helper: &mut HelperIO,
+    state: &mut BleState,
+    coordinator: &Arc<Coordinator>,
+    notify_rx: &mut mpsc::Receiver<Vec<u8>>,
+    cmd: u8,
+    payload: &[u8],
+    timeout_secs: u64,
+    request: Option<&mut oneshot::Sender<BleResult>>,
+) -> Result<Vec<u8>, String> {
     let mut packet = Vec::with_capacity(2 + payload.len());
     packet.push(cmd);
     packet.push(payload.len() as u8);
@@ -1764,12 +1814,28 @@ async fn send_command_inner(
     state.pending_response.take(); // drop stale
     state.pending_response = Some(tx);
 
-    helper.cmd_write(&packet).await?;
+    if let Err(error) = helper.cmd_write(&packet).await {
+        state.pending_response.take();
+        return Err(error);
+    }
 
     // Inner loop: process notifications while waiting for our response
+    // Finish the helper's write exchange before observing cancellation so its
+    // write acknowledgement cannot be mistaken for the cancel write's result.
+    let cancelled = async {
+        match request {
+            Some(reply) => reply.closed().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(cancelled);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     loop {
         tokio::select! {
+            _ = &mut cancelled => {
+                state.pending_response.take();
+                return Err(format!("cancelled: 0x{:02x}", cmd));
+            }
             result = &mut rx => {
                 return result.map_err(|_| format!("response dropped: 0x{:02x}", cmd));
             }
@@ -1817,7 +1883,15 @@ async fn send_fp_gated_inner(
     cmd: u8,
     payload: &[u8],
 ) -> BleResult {
-    let rsp = send_command_inner(helper, state, coordinator, notify_rx, cmd, payload, BLE_COMMAND_TIMEOUT_SECS).await?;
+    let rsp = match send_command_inner(
+        helper, state, coordinator, notify_rx, cmd, payload, BLE_COMMAND_TIMEOUT_SECS,
+    ).await {
+        Ok(rsp) => rsp,
+        Err(error) => {
+            helper.cancel_legacy_gate().await;
+            return Err(error);
+        }
+    };
     if rsp.is_empty() { return Err("empty response".into()); }
 
     let status = rsp[0];
@@ -1870,12 +1944,13 @@ async fn send_fp_gated_inner(
                 info!("FP-gate cancelled by caller");
                 state.gate_tx.take();
                 state.gate_pending = false;
-                let _ = helper.cmd_write(&[CMD_GATE_CANCEL, 0x00]).await;
+                helper.cancel_legacy_gate().await;
                 return Err("FP-gate cancelled".into());
             }
             _ = tokio::time::sleep_until(deadline) => {
                 state.gate_tx.take();
                 state.gate_pending = false;
+                helper.cancel_legacy_gate().await;
                 return Err("FP-gate timeout".into());
             }
         }
@@ -1887,6 +1962,60 @@ async fn send_fp_gated_inner(
         (false, Some(e)) => Err(format!("FP-gate failed: 0x{:02x}", e)),
         (false, None) => Err("FP-gate failed".into()),
     }
+}
+
+async fn send_routing_write(
+    helper: &mut HelperIO,
+    state: &mut BleState,
+    coordinator: &Arc<Coordinator>,
+    notify_rx: &mut mpsc::Receiver<Vec<u8>>,
+    payload: &[u8],
+    reply: &mut oneshot::Sender<BleResult>,
+) -> BleResult {
+    use immurok_common::fp_routing::{MANAGEMENT_CANCEL, WRITE};
+    if reply.is_closed() {
+        return Err("Routing request cancelled".into());
+    }
+    let initial = send_command_with_cancel(
+        helper, state, coordinator, notify_rx, WRITE, payload, BLE_COMMAND_TIMEOUT_SECS, Some(reply),
+    ).await;
+    if let Ok(frame) = &initial {
+        if let [status] = frame.as_slice() {
+            if *status != RSP_WAIT_FP {
+                return Ok((*status, vec![]));
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(BLE_FP_GATE_TIMEOUT_SECS);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = reply.closed() => break,
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    frame = notify_rx.recv() => match frame.as_deref() {
+                        Some([status @ (0 | 0x06 | 0xf6 | 0xfd | 0xfe | 0xff)]) => {
+                            return Ok((*status, vec![]));
+                        }
+                        Some(frame) => route_notification(frame, state, coordinator, helper).await,
+                        None => break,
+                    },
+                }
+            }
+        }
+    }
+
+    // A terminal reply can race cancellation. Only the tagged acknowledgement
+    // closes the command boundary. Legacy firmware requires a link reset.
+    helper.reset_required = true;
+    if helper.cmd_write(&[MANAGEMENT_CANCEL, 0]).await.is_ok() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(BLE_COMMAND_TIMEOUT_SECS);
+        while let Ok(Some(frame)) = tokio::time::timeout_at(deadline, notify_rx.recv()).await {
+            if matches!(frame.as_slice(), [MANAGEMENT_CANCEL, RSP_OK | RSP_BUSY]) {
+                helper.reset_required = false;
+                break;
+            }
+            route_notification(&frame, state, coordinator, helper).await;
+        }
+    }
+    Err("Routing request cancelled or timed out".into())
 }
 
 // ── Pairing ─────────────────────────────────────────────────────────────────
@@ -2232,12 +2361,18 @@ async fn do_auth_request(
     coordinator: &Arc<Coordinator>,
     notify_rx: &mut mpsc::Receiver<Vec<u8>>,
 ) -> Result<bool, String> {
-    let rsp = send_command_inner(helper, state, coordinator, notify_rx, CMD_AUTH_REQUEST, &[], BLE_COMMAND_TIMEOUT_SECS).await?;
-    if rsp.is_empty() { return Err("empty response".into()); }
-
-    let status = rsp[0];
-    if status == RSP_OK { return Ok(true); } // cooldown
-    if status != RSP_WAIT_FP { return Err(format!("AUTH_REQUEST failed: 0x{:02x}", status)); }
+    let rsp = match send_command_inner(
+        helper, state, coordinator, notify_rx, CMD_AUTH_REQUEST, &[], BLE_COMMAND_TIMEOUT_SECS,
+    ).await {
+        Ok(rsp) => rsp,
+        Err(error) => {
+            helper.cancel_legacy_gate().await;
+            return Err(error);
+        }
+    };
+    if rsp != [RSP_WAIT_FP] {
+        return Ok(false);
+    }
 
     // Wait for [00] (success) or [07] (not match) via auth_pending
     let (auth_tx, mut auth_rx) = oneshot::channel();
@@ -2264,12 +2399,13 @@ async fn do_auth_request(
                 info!("AUTH cancelled by dialog/caller");
                 state.auth_tx.take();
                 state.auth_pending = false;
-                let _ = helper.cmd_write(&[CMD_GATE_CANCEL, 0x00]).await;
+                helper.cancel_legacy_gate().await;
                 return Ok(false);
             }
             _ = tokio::time::sleep_until(deadline) => {
                 state.auth_tx.take();
                 state.auth_pending = false;
+                helper.cancel_legacy_gate().await;
                 return Ok(false); // timeout
             }
         }
@@ -2290,6 +2426,9 @@ async fn handle_ble_command(
     match cmd {
         BleCommand::SendCommand { cmd: c, payload, reply } => {
             let result = send_command_inner(helper, state, coordinator, notify_rx, c, &payload, BLE_COMMAND_TIMEOUT_SECS).await;
+            if c == CMD_GATE_CANCEL && result.is_err() {
+                helper.reset_required = true;
+            }
             let _ = reply.send(match result {
                 Ok(data) => { let s = data.first().copied().unwrap_or(RSP_ERROR); Ok((s, data[1..].to_vec())) }
                 Err(e) => Err(e),
@@ -2297,6 +2436,15 @@ async fn handle_ble_command(
         }
         BleCommand::SendFpGated { cmd: c, payload, reply } => {
             let result = send_fp_gated_inner(helper, state, coordinator, notify_rx, c, &payload).await;
+            let _ = reply.send(result);
+        }
+        BleCommand::RoutingWrite { generation, payload, mut reply } => {
+            let result = if generation == coordinator.ble_generation.load(Ordering::Acquire) &&
+                coordinator.challenge_verified.load(Ordering::Relaxed) {
+                send_routing_write(helper, state, coordinator, notify_rx, &payload, &mut reply).await
+            } else {
+                Err("BLE connection changed".into())
+            };
             let _ = reply.send(result);
         }
         BleCommand::Pair { reply } => {
@@ -2311,8 +2459,12 @@ async fn handle_ble_command(
                 .await;
             let _ = reply.send(result);
         }
-        BleCommand::AuthRequest { reply } => {
-            let result = do_auth_request(helper, state, coordinator, notify_rx).await;
+        BleCommand::AuthRequest { generation, reply } => {
+            let result = if !reply.is_closed() && generation == coordinator.ble_generation.load(Ordering::Acquire) {
+                do_auth_request(helper, state, coordinator, notify_rx).await
+            } else {
+                Ok(false)
+            };
             let _ = reply.send(result);
         }
         BleCommand::OtaWriteRead { data, timeout_ms, reply } => {

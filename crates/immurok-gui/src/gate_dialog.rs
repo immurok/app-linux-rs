@@ -131,6 +131,16 @@ pub async fn run<T: Send + 'static>(
     hint: &str,
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Option<Result<T, String>> {
+    run_with_cancel(parent, title, hint, work, || { std::thread::spawn(cancel_gate); }).await
+}
+
+pub async fn run_with_cancel<T: Send + 'static>(
+    parent: &impl IsA<gtk::Window>,
+    title: &str,
+    hint: &str,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    on_cancel: impl Fn() + 'static,
+) -> Option<Result<T, String>> {
     let window = gtk::Window::builder()
         .transient_for(parent)
         .destroy_with_parent(true)
@@ -161,26 +171,20 @@ pub async fn run<T: Send + 'static>(
     window.set_child(Some(&root));
 
     let cancelled = Rc::new(Cell::new(false));
-    let c = cancelled.clone();
     // A `WeakRef`, not a strong clone: the window strong-owns this button
     // via the widget tree, so a strong `window` clone here would keep the
     // whole dialog alive forever after it closes (`gtk_window_destroy` does
     // not run dispose).
     let w = window.downgrade();
     cancel.connect_clicked(move |_| {
-        c.set(true);
-        std::thread::spawn(cancel_gate);
         if let Some(w) = w.upgrade() {
             w.close();
         }
     });
     let c = cancelled.clone();
     window.connect_close_request(move |_| {
-        // Closing via the WM (Alt+F4) is a cancel too; the button path has
-        // already set the flag and sent the cancel.
-        if !c.get() {
-            c.set(true);
-            std::thread::spawn(cancel_gate);
+        if !c.replace(true) {
+            on_cancel();
         }
         glib::Propagation::Proceed
     });

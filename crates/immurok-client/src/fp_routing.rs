@@ -1,5 +1,8 @@
 //! Synchronous calls for the concurrent firmware's shared settings.
 use std::time::Duration;
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
 
 pub use immurok_common::fp_routing::{FingerRoute, RoutingStatus};
 use immurok_common::fp_routing::{valid_write, CAPS, FINGERS};
@@ -42,7 +45,9 @@ pub fn snapshot() -> Result<Option<Snapshot>, String> {
             }
             fingers[finger as usize] = Some(route);
         }
-        if coherent { return Ok(Some(Snapshot { status, fingers })); }
+        if coherent && self::status()? == Some(status) {
+            return Ok(Some(Snapshot { status, fingers }));
+        }
     }
     Err("Assignments changed while loading. Refresh and try again.".into())
 }
@@ -57,6 +62,31 @@ pub enum Change<'a> {
 }
 
 pub fn save(revision: u16, change: Change<'_>) -> Result<(), String> {
+    save_cancellable(revision, change, &SaveCancellation::default())
+}
+
+#[derive(Clone, Default)]
+pub struct SaveCancellation(Arc<Mutex<SaveRequest>>);
+
+#[derive(Default)]
+struct SaveRequest {
+    cancelled: bool,
+    stream: Option<UnixStream>,
+}
+
+impl SaveCancellation {
+    pub fn cancel(&self) {
+        let mut request = self.0.lock().unwrap();
+        request.cancelled = true;
+        if let Some(stream) = request.stream.take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+pub fn save_cancellable(
+    revision: u16, change: Change<'_>, cancellation: &SaveCancellation,
+) -> Result<(), String> {
     let mut data = revision.to_le_bytes().to_vec();
     match change {
         Change::Route(finger, host) => data.extend_from_slice(&[0, finger, host]),
@@ -69,8 +99,18 @@ pub fn save(revision: u16, change: Change<'_>) -> Result<(), String> {
         Change::Unlink(host) => data.extend_from_slice(&[4, host]),
     }
     if !valid_write(&data) { return Err("Invalid assignment or name (maximum 24 UTF-8 bytes)".into()); }
-    let reply = DaemonClient::connect()?.send_with_timeout(
-        &format!("FP_ROUTE:WRITE:{}", hex::encode(data)), Duration::from_secs(60))?;
+    let mut client = DaemonClient::connect()?;
+    {
+        let mut request = cancellation.0.lock().unwrap();
+        if request.cancelled {
+            return Err("Cancelled".into());
+        }
+        request.stream = Some(client.clone_stream()?);
+    }
+    let reply = client.send_with_timeout(
+        &format!("FP_ROUTE:WRITE:{}", hex::encode(data)), Duration::from_secs(60));
+    cancellation.0.lock().unwrap().stream = None;
+    let reply = reply?;
     match reply.as_str() {
         "OK:SAVED" => Ok(()),
         "ERROR:STALE_REVISION" => Err("Assignments changed on another PC. Review them and try again.".into()),

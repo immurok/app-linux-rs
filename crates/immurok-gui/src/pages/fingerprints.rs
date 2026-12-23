@@ -404,6 +404,14 @@ impl FingerprintsPage {
         });
         let host = gtk::DropDown::from_strings(&["Unassigned", &hosts[0], &hosts[1]]);
         host.set_selected(u32::from(route.host));
+        let paired = snapshot.status.paired;
+        let original_host = route.host;
+        host.connect_selected_notify(move |host| {
+            let selected = host.selected();
+            if (1..=2).contains(&selected) && paired & (1 << (selected - 1)) == 0 {
+                host.set_selected(u32::from(original_host));
+            }
+        });
         host.update_property(&[gtk::accessible::Property::Label("Unlock destination")]);
         row.append(&host);
 
@@ -633,38 +641,70 @@ impl FingerprintsPage {
         let this = self.clone();
         glib::spawn_future_local(async move {
             let total = changes.len();
-            let mut saved = 0;
-            for (slot, name, host) in changes {
+            let mut failure = None;
+            for (slot, name, host) in changes.iter().cloned() {
                 let result = if let Some(name) = name {
                     run_blocking(move || fp_routing::save(revision, Change::Rename(slot, &name))).await
                 } else if let (Some(window), Some(host)) = (this.window(), host) {
-                    gate_dialog::run(&window, "Change unlock destination",
+                    let cancel = fp_routing::SaveCancellation::default();
+                    let request = cancel.clone();
+                    gate_dialog::run_with_cancel(&window, "Change unlock destination",
                         "Touch an enrolled finger to confirm the new destination.",
-                        move || fp_routing::save(revision, Change::Route(slot, host))).await
+                        move || fp_routing::save_cancellable(revision, Change::Route(slot, host), &request),
+                        move || cancel.cancel()).await
                 } else {
                     None
                 };
                 match result {
                     Some(Ok(())) => {
-                        saved += 1;
                         // An accepted write advances the firmware revision once.
                         revision = revision.wrapping_add(1);
                     }
                     Some(Err(error)) => {
-                        this.toast(&format!("Saved {saved} of {total} edits. {}", glib::markup_escape_text(&error)));
+                        failure = Some(error);
                         break;
                     }
                     None => {
-                        this.toast(&format!("Saved {saved} of {total} edits."));
                         break;
                     }
                 }
             }
+            let Some(Ok(Some(snapshot))) = run_blocking(fp_routing::snapshot).await else {
+                this.toast("Could not verify which changes were saved on the device. Your edits are still here.");
+                this.set_busy(false);
+                return;
+            };
+            this.slots.set(FpSlots { bitmap: snapshot.status.enrolled });
+            this.routes.replace(Some(snapshot));
+            this.populate();
+            let mut saved = 0;
+            let routes = this.routes.borrow();
+            let editors = this.editors.borrow();
+            for (slot, name, host) in changes {
+                let Some(route) = routes.as_ref().and_then(|map| map.fingers[usize::from(slot)].as_ref()) else {
+                    continue;
+                };
+                let Some(editor) = editors.iter().find(|editor| editor.slot == slot) else {
+                    continue;
+                };
+                if let Some(name) = name {
+                    if route.name == name { saved += 1; }
+                    else { editor.name.set_text(&name); }
+                } else if let Some(host) = host {
+                    if route.host == host { saved += 1; }
+                    else { editor.host.set_selected(u32::from(host)); }
+                }
+            }
             if saved == total {
                 this.toast("Changes saved on the device.");
+            } else if let Some(error) = failure {
+                this.toast(&format!("Verified {saved} of {total} edits on the device. {}", glib::markup_escape_text(&error)));
+            } else {
+                this.toast(&format!("Verified {saved} of {total} edits on the device."));
             }
+            drop(editors);
+            drop(routes);
             this.set_busy(false);
-            this.load();
         });
     }
 

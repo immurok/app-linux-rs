@@ -147,6 +147,9 @@ pub enum SlotClearAck {
 /// hands back — same convention as [`parse_slot_status`].
 pub fn classify_slot_clear_ack(first: u8, rest: &[u8]) -> SlotClearAck {
     if first != CMD_SLOT_CLEAR {
+        if rest.is_empty() && matches!(first, 0xfd..=0xff) {
+            return SlotClearAck::Refused;
+        }
         return SlotClearAck::Unrecognised;
     }
     match rest.first() {
@@ -395,6 +398,8 @@ mod tests {
         // [0x3C][0xFE]: device refused and did NOT reboot — must not be
         // conflated with a lost answer.
         assert_eq!(classify_slot_clear_ack(CMD_SLOT_CLEAR, &[0xFE]), SlotClearAck::Refused);
+        assert_eq!(classify_slot_clear_ack(0xff, &[]), SlotClearAck::Refused);
+        assert_eq!(classify_slot_clear_ack(0xfd, &[]), SlotClearAck::Refused);
     }
 
     #[test]

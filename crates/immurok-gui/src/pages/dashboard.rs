@@ -140,8 +140,8 @@ impl DashboardPage {
                     _ => None,
                 };
                 let routing = if paired && slots.is_some_and(|s| s.mine.is_some()) {
-                    fp_routing::status().ok().flatten()
-                } else { None };
+                    fp_routing::status()
+                } else { Ok(None) };
                 (status, settings, paired, slots, routing)
             })
             .await;
@@ -155,7 +155,7 @@ impl DashboardPage {
         });
     }
 
-    fn apply(&self, status: &DeviceStatus, settings: Option<&Settings>, paired: bool, slots: Option<HostSlots>, routing: Option<RoutingStatus>) {
+    fn apply(&self, status: &DeviceStatus, settings: Option<&Settings>, paired: bool, slots: Option<HostSlots>, routing: Result<Option<RoutingStatus>, String>) {
         self.paired.set(paired);
         if let Some(s) = self.sidebar() {
             s.apply(status, paired);
