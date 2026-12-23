@@ -33,7 +33,11 @@ use super::{confirm, run_blocking};
 pub struct FingerprintsPage {
     /// "loading" | "disconnected" | "content"
     root: gtk::Stack,
+    group: adw::PreferencesGroup,
     flow: gtk::FlowBox,
+    route_list: gtk::ListBox,
+    editors: RefCell<Vec<RouteEditor>>,
+    save_button: gtk::Button,
     add_switch: gtk::Button,
     test_button: gtk::Button,
     refresh_button: gtk::Button,
@@ -47,6 +51,20 @@ pub struct FingerprintsPage {
     busy: Cell<bool>,
     loading: Cell<bool>,
     have_data: Cell<bool>,
+}
+
+struct RouteEditor {
+    slot: u8,
+    display_name: String,
+    original_host: u8,
+    name: gtk::Entry,
+    host: gtk::DropDown,
+}
+
+impl RouteEditor {
+    fn changed(&self) -> bool {
+        self.name.text() != self.display_name || self.host.selected() != u32::from(self.original_host)
+    }
 }
 
 /// Our own symbolic fingerprint glyph, bundled as a gresource
@@ -73,6 +91,11 @@ impl FingerprintsPage {
             .homogeneous(true)
             .build();
         group.add(&flow);
+        let route_list = gtk::ListBox::new();
+        route_list.add_css_class("boxed-list");
+        route_list.set_selection_mode(gtk::SelectionMode::None);
+        route_list.set_visible(false);
+        group.add(&route_list);
 
         let header_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let add_switch = gtk::Button::builder().label("Add switch fingerprint").valign(gtk::Align::Center).visible(false).build();
@@ -80,6 +103,9 @@ impl FingerprintsPage {
         let refresh_button = gtk::Button::builder().icon_name("view-refresh-symbolic").valign(gtk::Align::Center).tooltip_text("Refresh").build();
         refresh_button.add_css_class("flat");
         header_actions.append(&add_switch);
+        let save_button = gtk::Button::builder().label("Save changes").valign(gtk::Align::Center).visible(false).build();
+        save_button.add_css_class("suggested-action");
+        header_actions.append(&save_button);
         header_actions.append(&test_button);
         header_actions.append(&refresh_button);
         group.set_header_suffix(Some(&header_actions));
@@ -107,7 +133,11 @@ impl FingerprintsPage {
 
         let this = Rc::new(Self {
             root,
+            group,
             flow,
+            route_list,
+            editors: RefCell::new(Vec::new()),
+            save_button,
             add_switch,
             test_button,
             refresh_button,
@@ -134,9 +164,15 @@ impl FingerprintsPage {
             }
         });
         let weak = Rc::downgrade(&this);
+        this.save_button.connect_clicked(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.save_routes();
+            }
+        });
+        let weak = Rc::downgrade(&this);
         this.refresh_button.connect_clicked(move |_| {
             if let Some(p) = weak.upgrade() {
-                p.load();
+                p.refresh();
             }
         });
         this
@@ -159,11 +195,14 @@ impl FingerprintsPage {
             let Some(window) = window.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if window.is_visible() && this.root.is_mapped() && !this.busy.get() && !this.loading.get() {
+            if window.is_visible() && this.root.is_mapped()
+                && !this.busy.get() && !this.loading.get() && !this.has_edits()
+            {
                 let weak = Rc::downgrade(&this);
                 glib::spawn_future_local(async move {
                     let r = run_blocking(|| (query_status(), fp_routing::status())).await;
                     let Some(this) = weak.upgrade() else { return };
+                    if this.busy.get() || this.has_edits() { return; }
                     match r {
                         Some((Ok(s), _)) if s.connected != this.connected.get() => this.load(),
                         Some((Err(_), _)) if this.connected.get() => this.load(),
@@ -190,17 +229,41 @@ impl FingerprintsPage {
         self.update_buttons();
     }
 
+    fn has_edits(&self) -> bool {
+        self.editors.borrow().iter().any(RouteEditor::changed)
+    }
+
     fn update_buttons(&self) {
         let slots = self.slots.get();
         let free = self.connected.get() && !self.busy.get() && !self.loading.get();
         self.add_switch.set_visible(self.routes.borrow().is_none() && self.hosts_supported.get() && !slots.switch_enrolled());
         self.add_switch.set_sensitive(free);
+        self.save_button.set_visible(self.routes.borrow().is_some());
+        self.save_button.set_sensitive(free && self.has_edits());
+        self.route_list.set_sensitive(free);
         self.test_button.set_sensitive(free && slots.any());
         self.refresh_button.set_sensitive(!self.busy.get() && !self.loading.get());
         // The "+" card is rebuilt by populate(); flip its sensitivity here.
         if let Some(add) = self.flow.last_child().and_then(|c| c.first_child()) {
             add.set_sensitive(free && slots.first_free_auth_slot().is_some());
         }
+    }
+
+    fn refresh(self: &Rc<Self>) {
+        if !self.has_edits() {
+            self.load();
+            return;
+        }
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let Some(window) = this.window() else { return };
+            if confirm(&window, "Discard fingerprint edits?",
+                "Refreshing will reload the settings saved on the device.", "Discard").await
+                && !this.busy.get()
+            {
+                this.load();
+            }
+        });
     }
 
     fn load(self: &Rc<Self>) {
@@ -242,6 +305,7 @@ impl FingerprintsPage {
                     this.connected.set(false);
                     this.have_data.set(false);
                     this.routes.replace(None);
+                    this.editors.borrow_mut().clear();
                     if !e.contains("NOT_CONNECTED") {
                         this.toast(&format!("Daemon unavailable: {}", glib::markup_escape_text(&e)));
                     }
@@ -257,40 +321,124 @@ impl FingerprintsPage {
         while let Some(child) = self.flow.first_child() {
             self.flow.remove(&child);
         }
+        while let Some(child) = self.route_list.first_child() {
+            self.route_list.remove(&child);
+        }
+        self.editors.borrow_mut().clear();
+
         let settings = settings_store::load();
         let slots = self.slots.get();
-        for slot in slots.auth_slots() {
-            let local_name = settings.fingerprint_name(slot);
-            let default_name = format!("Finger {}", slot + 1);
-            let routes = self.routes.borrow();
-            let route = routes.as_ref().and_then(|map| map.fingers[slot as usize].as_ref());
-            let name = match route {
-                Some(route) if !route.name.is_empty() => route.name.as_str(),
-                Some(_) => default_name.as_str(),
-                None => local_name.as_str(),
-            };
-            let card = self.finger_card(slot, name);
-            if let Some(route) = route.filter(|route| route.name.is_empty() && local_name != default_name) {
-                let import = gtk::Button::with_label("Use saved local name");
-                let weak = Rc::downgrade(self);
-                let revision = route.revision;
-                import.connect_clicked(move |_| {
-                    if let Some(page) = weak.upgrade() {
-                        page.save_route(revision, slot, None, local_name.clone());
-                    }
-                });
-                if let Some(card) = card.downcast_ref::<gtk::Box>() {
-                    card.append(&import);
+        let routes = self.routes.borrow();
+        self.flow.set_visible(routes.is_none());
+        self.route_list.set_visible(routes.is_some());
+        self.group.set_description(Some(if routes.is_some() {
+            "Choose which PC each fingerprint unlocks."
+        } else {
+            "Touch the sensor to unlock and authorize sudo."
+        }));
+        if let Some(snapshot) = routes.as_ref() {
+            for slot in slots.auth_slots() {
+                if let Some(route) = &snapshot.fingers[slot as usize] {
+                    self.route_list.append(&self.route_row(slot, route, snapshot, &settings.fingerprint_name(slot)));
                 }
             }
-            self.flow.insert(&card, -1);
+            if let Some(slot) = slots.first_free_auth_slot() {
+                let row = adw::ActionRow::builder().title("Add fingerprint").activatable(false).build();
+                let add = gtk::Button::builder().icon_name("list-add-symbolic")
+                    .tooltip_text("Add fingerprint").valign(gtk::Align::Center).build();
+                let weak = Rc::downgrade(self);
+                add.connect_clicked(move |_| {
+                    if let Some(page) = weak.upgrade() {
+                        page.add(slot);
+                    }
+                });
+                row.add_suffix(&add);
+                self.route_list.append(&row);
+            }
+        } else {
+            for slot in slots.auth_slots() {
+                self.flow.insert(&self.finger_card(slot, &settings.fingerprint_name(slot)), -1);
+            }
+            if slots.switch_enrolled() {
+                self.flow.insert(&self.finger_card(SWITCH_SLOT, settings_store::GuiSettings::SWITCH_NAME), -1);
+            }
+            self.flow.insert(&self.add_card(), -1);
         }
-        if self.routes.borrow().is_none() && slots.switch_enrolled() {
-            let card = self.finger_card(SWITCH_SLOT, settings_store::GuiSettings::SWITCH_NAME);
-            self.flow.insert(&card, -1);
+    }
+
+    fn route_row(
+        self: &Rc<Self>, slot: u8, route: &fp_routing::FingerRoute, snapshot: &Snapshot, local_name: &str,
+    ) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.set_margin_start(12);
+        row.set_margin_end(12);
+        row.set_margin_top(6);
+        row.set_margin_bottom(6);
+
+        let icon = gtk::Image::from_icon_name(finger_icon_name());
+        icon.set_pixel_size(20);
+        row.append(&icon);
+
+        let default_name = format!("Finger {}", slot + 1);
+        let display_name = if route.name.is_empty() { &default_name } else { &route.name };
+        let name = gtk::Entry::builder().hexpand(true).width_chars(8).text(display_name)
+            .tooltip_text("Use up to 24 UTF-8 bytes. Clear the name to use the default.").build();
+        name.update_property(&[gtk::accessible::Property::Label("Fingerprint name")]);
+        if route.name.is_empty() && local_name != default_name {
+            name.set_icon_from_icon_name(gtk::EntryIconPosition::Secondary, Some("edit-paste-symbolic"));
+            name.set_icon_tooltip_text(gtk::EntryIconPosition::Secondary, Some("Use saved local name"));
+            let local_name = local_name.to_owned();
+            name.connect_icon_release(move |entry, _| entry.set_text(&local_name));
         }
-        self.flow.insert(&self.add_card(), -1);
-        self.update_buttons();
+        row.append(&name);
+
+        let hosts = [1u8, 2].map(|host| {
+            let bit = 1 << (host - 1);
+            if snapshot.status.paired & bit == 0 {
+                format!("PC {host} (empty)")
+            } else if snapshot.status.dormant & bit != 0 {
+                format!("PC {host} (inactive)")
+            } else {
+                format!("PC {host}")
+            }
+        });
+        let host = gtk::DropDown::from_strings(&["Unassigned", &hosts[0], &hosts[1]]);
+        host.set_selected(u32::from(route.host));
+        host.update_property(&[gtk::accessible::Property::Label("Unlock destination")]);
+        row.append(&host);
+
+        let last = (self.slots.get().bitmap & 0x1f).count_ones() == 1;
+        let delete = gtk::Button::builder().icon_name("user-trash-symbolic")
+            .sensitive(!last)
+            .tooltip_text(if last { "Enroll another fingerprint first" } else { "Delete fingerprint" })
+            .build();
+        delete.add_css_class("flat");
+        row.append(&delete);
+
+        let weak = Rc::downgrade(self);
+        let saved_name = display_name.to_owned();
+        delete.connect_clicked(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.delete(slot, saved_name.clone());
+            }
+        });
+        self.editors.borrow_mut().push(RouteEditor {
+            slot, original_host: route.host, display_name: display_name.to_owned(),
+            name: name.clone(), host: host.clone(),
+        });
+        let weak = Rc::downgrade(self);
+        name.connect_changed(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.update_buttons();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        host.connect_selected_notify(move |_| {
+            if let Some(page) = weak.upgrade() {
+                page.update_buttons();
+            }
+        });
+        row
     }
 
     fn finger_card(self: &Rc<Self>, slot: u8, name: &str) -> gtk::Widget {
@@ -325,36 +473,6 @@ impl FingerprintsPage {
         name_stack.set_visible_child_name("label");
         inner.append(&name_stack);
 
-        if let Some(snap) = self.routes.borrow().as_ref() {
-            if let Some(route) = snap.fingers.get(slot as usize).and_then(Option::as_ref) {
-                let hosts = [1u8, 2].map(|host| {
-                    let bit = 1 << (host - 1);
-                    if snap.status.paired & bit == 0 {
-                        format!("PC {host} (empty)")
-                    } else if snap.status.dormant & bit != 0 {
-                        format!("PC {host} (restore required)")
-                    } else {
-                        format!("PC {host}")
-                    }
-                });
-                let selector = gtk::DropDown::from_strings(&["Unassigned", &hosts[0], &hosts[1]]);
-                selector.set_selected(u32::from(route.host));
-                selector.update_property(&[gtk::accessible::Property::Label("Unlock destination")]);
-                let current = route.host;
-                let revision = route.revision;
-                let weak = Rc::downgrade(self);
-                selector.connect_selected_notify(move |selector| {
-                    let value = selector.selected();
-                    if value <= 2 && value as u8 != current {
-                        if let Some(page) = weak.upgrade() {
-                            page.save_route(revision, slot, Some(value as u8), String::new());
-                        }
-                    }
-                });
-                inner.append(&selector);
-            }
-        }
-
         if slot == SWITCH_SLOT {
             let hint = gtk::Label::builder()
                 .label("This finger only switches hosts — it never unlocks or authenticates")
@@ -385,13 +503,9 @@ impl FingerprintsPage {
             entry.connect_activate(move |e| {
                 let text = e.text().to_string();
                 if let (Some(p), Some(lb)) = (weak.upgrade(), lb.upgrade()) {
-                    if let Some(revision) = p.routes.borrow().as_ref().map(|snap| snap.status.revision) {
-                        p.save_route(revision, slot, None, text);
-                    } else {
-                        let shown = p.rename(slot, &text);
-                        lb.set_text(&shown);
-                        e.set_text(&shown);
-                    }
+                    let shown = p.rename(slot, &text);
+                    lb.set_text(&shown);
+                    e.set_text(&shown);
                 }
                 if let Some(ns) = ns.upgrade() {
                     ns.set_visible_child_name("label");
@@ -429,14 +543,12 @@ impl FingerprintsPage {
         // Hover-revealed delete button in the top-right corner.
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&card));
-        let last = self.routes.borrow().is_some() && (self.slots.get().bitmap & 0x1f).count_ones() == 1;
         let trash = gtk::Button::builder()
-            .sensitive(!last)
             .icon_name("user-trash-symbolic")
             .halign(gtk::Align::End)
             .valign(gtk::Align::Start)
             .visible(false)
-            .tooltip_text(if last { "Enroll another fingerprint first" } else { "Delete (requires a touch on the device)" })
+            .tooltip_text("Delete (requires a touch on the device)")
             .build();
         trash.add_css_class("destructive-action");
         trash.add_css_class("circular");
@@ -492,23 +604,64 @@ impl FingerprintsPage {
         button.upcast()
     }
 
-    /// Persist a new name; returns the name that is now displayed.
-    fn save_route(self: &Rc<Self>, revision: u16, finger: u8, host: Option<u8>, name: String) {
-        if self.busy.get() || self.loading.get() { return; }
+    fn save_routes(self: &Rc<Self>) {
+        if self.busy.get() || self.loading.get() {
+            return;
+        }
+        let Some(mut revision) = self.routes.borrow().as_ref().map(|map| map.status.revision) else {
+            return;
+        };
+        let mut changes = Vec::new();
+        for editor in self.editors.borrow().iter() {
+            let name = editor.name.text();
+            if name != editor.display_name {
+                if name.len() > 24 || name.chars().any(char::is_control) {
+                    self.toast("Use up to 24 UTF-8 bytes and no control characters.");
+                    editor.name.grab_focus();
+                    return;
+                }
+                changes.push((editor.slot, Some(name.to_string()), None));
+            }
+            let host = editor.host.selected();
+            if host <= 2 && host != u32::from(editor.original_host) {
+                changes.push((editor.slot, None, Some(host as u8)));
+            }
+        }
+        if changes.is_empty() { return; }
+
         self.set_busy(true);
         let this = self.clone();
         glib::spawn_future_local(async move {
-            let result = if let Some(host) = host {
-                if let Some(window) = this.window() {
+            let total = changes.len();
+            let mut saved = 0;
+            for (slot, name, host) in changes {
+                let result = if let Some(name) = name {
+                    run_blocking(move || fp_routing::save(revision, Change::Rename(slot, &name))).await
+                } else if let (Some(window), Some(host)) = (this.window(), host) {
                     gate_dialog::run(&window, "Change unlock destination",
                         "Touch an enrolled finger to confirm the new destination.",
-                        move || fp_routing::save(revision, Change::Route(finger, host))).await
-                } else { None }
-            } else {
-                run_blocking(move || fp_routing::save(revision, Change::Rename(finger, &name))).await
-            };
-            if let Some(Err(error)) = result {
-                this.toast(&format!("Could not save: {}", glib::markup_escape_text(&error)));
+                        move || fp_routing::save(revision, Change::Route(slot, host))).await
+                } else {
+                    None
+                };
+                match result {
+                    Some(Ok(())) => {
+                        saved += 1;
+                        // An accepted write advances the firmware revision once.
+                        revision = revision.wrapping_add(1);
+                    }
+                    Some(Err(error)) => {
+                        this.toast(&format!("Saved {saved} of {total} edits. {}", glib::markup_escape_text(&error)));
+                        break;
+                    }
+                    None => {
+                        this.toast(&format!("Saved {saved} of {total} edits."));
+                        break;
+                    }
+                }
+            }
+            if saved == total {
+                this.toast("Changes saved on the device.");
             }
             this.set_busy(false);
             this.load();
@@ -525,6 +678,10 @@ impl FingerprintsPage {
     }
 
     fn add(self: &Rc<Self>, slot: u8) {
+        if self.has_edits() {
+            self.toast("Save your changes before adding or deleting a fingerprint.");
+            return;
+        }
         if self.busy.get() {
             return;
         }
@@ -558,6 +715,10 @@ impl FingerprintsPage {
     }
 
     fn delete(self: &Rc<Self>, slot: u8, name: String) {
+        if self.has_edits() {
+            self.toast("Save your changes before adding or deleting a fingerprint.");
+            return;
+        }
         if self.busy.get() {
             return;
         }
