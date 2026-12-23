@@ -6,7 +6,7 @@
 //! process, which holds one long-lived connection to the daemon socket:
 //!
 //!   daemon → agent   UI:DIALOG:AUTH                 show the touch prompt
-//!                    UI:DIALOG:AGENT:<secs>:<cmd>   show the agent approval
+//!                    UI:REVIEW:<id>:<cmd>          show the agent approval
 //!                    UI:DISMISS                     take it down
 //!                    NOTIFY:<text>                  desktop notification
 //!                    TTY_HINT:<pid>:<code>          FP-gate hint on that
@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 
@@ -102,6 +102,7 @@ async fn run() -> Result<End, String> {
 
     let mut lines = BufReader::new(rx).lines();
     let mut dialog: Option<Child> = None;
+    let mut reviewing = false;
     let mut first = true;
     // Dropped when the connection does, which erases any half-drawn hint: if
     // the daemon dies mid-gate, the user's terminal must not keep spinning.
@@ -120,7 +121,26 @@ async fn run() -> Result<End, String> {
                         }
                     }
                     first = false;
-                    handle(line, &mut dialog, &mut hints).await;
+                    if line.starts_with("UI:DIALOG:AGENT:") {
+                        // Legacy daemon: no verifiable full-command review.
+                        tx.write_all(b"UI:CANCEL\n").await.map_err(|e| e.to_string())?;
+                    } else if let Some(review) = line.strip_prefix("UI:REVIEW:") {
+                        take_down(dialog.take());
+                        let (id, cmd) = review.split_once(':').ok_or("invalid review")?;
+                        dialog = open_review(cmd).await;
+                        reviewing = dialog.is_some();
+                        let reply = if reviewing {
+                            format!("UI:READY:{id}\n")
+                        } else {
+                            "UI:CANCEL\n".to_owned()
+                        };
+                        tx.write_all(reply.as_bytes()).await.map_err(|e| e.to_string())?;
+                    } else {
+                        if line == "UI:DISMISS" || line == "UI:DIALOG:AUTH" {
+                            reviewing = false;
+                        }
+                        handle(line, &mut dialog, &mut hints).await;
+                    }
                 }
                 Ok(None) => return Ok(End::Closed),
                 Err(e) => return Err(format!("read failed: {e}")),
@@ -133,7 +153,8 @@ async fn run() -> Result<End, String> {
                 dialog = None;
                 // 0: we closed it. DIALOG_NO_DISPLAY: it could not open a
                 // window at all — nobody cancelled anything.
-                if code != Some(0) && code != Some(DIALOG_NO_DISPLAY) {
+                if reviewing || (code != Some(0) && code != Some(DIALOG_NO_DISPLAY)) {
+                    reviewing = false;
                     if tx.write_all(b"UI:CANCEL\n").await.is_err() {
                         return Err("cancel write failed".into());
                     }
@@ -146,13 +167,6 @@ async fn run() -> Result<End, String> {
 async fn handle(line: &str, dialog: &mut Option<Child>, hints: &mut tty::HintRenderer) {
     if line == "UI:DIALOG:AUTH" {
         replace_dialog(dialog, spawn_dialog(&[]));
-    } else if let Some(rest) = line.strip_prefix("UI:DIALOG:AGENT:") {
-        // "<secs>:<command>" — the command may itself contain ':', so split once.
-        let (secs, cmd) = rest.split_once(':').unwrap_or(("30", rest));
-        replace_dialog(
-            dialog,
-            spawn_dialog(&["--agent", "--command", cmd, "--timeout", secs]),
-        );
     } else if line == "UI:DISMISS" {
         take_down(dialog.take());
     } else if let Some(text) = line.strip_prefix("NOTIFY:") {
@@ -254,6 +268,31 @@ fn parse_display_env(text: &str) -> Vec<(String, String)> {
         .filter(|(k, v)| DISPLAY_VARS.contains(k) && !v.is_empty())
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
+}
+
+async fn open_review(cmd: &str) -> Option<Child> {
+    let mut child = Command::new(dialog_path())
+        .arg("--agent")
+        .arg("--review-stdin")
+        .stdin(Stdio::piped())
+        .envs(display_env())
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // Keep the command out of the dialog's process listing. Bound both
+    // the write (a large command may fill a pipe) and the acknowledgement.
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let mut input = child.stdin.take()?;
+        input.write_all(cmd.as_bytes()).await.ok()?;
+        drop(input);
+        let mut ready = [0; 6];
+        child.stdout.as_mut()?.read_exact(&mut ready).await.ok()?;
+        (ready == *b"READY\n").then_some(child)
+    })
+    .await
+    .ok()?
 }
 
 fn spawn_dialog(args: &[&str]) -> Option<Child> {

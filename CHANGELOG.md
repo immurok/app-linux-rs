@@ -3,6 +3,23 @@
 All notable changes to the immurok Linux companion (daemon, CLI/TUI and PAM
 module) are documented here. Versions follow the workspace crate version.
 
+## 0.9.7-beta — 2026-12-23
+
+### Security
+
+- Agent approval now requires a visible, scrollable GTK dialog containing
+  the complete argument list. Update imk, daemon, session agent and dialog
+  together. Headless agent approvals are disabled.
+- A fingerprint approval can cover one sudo PAM request from the approved
+  process tree within ten seconds. If Linux cannot verify the wrapper's
+  identity and ancestry, sudo follows its normal authentication flow.
+
+### Fixed
+
+- PAM: pressing a key at the terminal fingerprint prompt cancels the wait
+  immediately and lets the password prompt take over. Input during the wait
+  is hidden and discarded so it cannot reach the shell (app-linux-rs#43).
+
 ## 0.9.6-beta — 2026-12-17
 
 ### Security

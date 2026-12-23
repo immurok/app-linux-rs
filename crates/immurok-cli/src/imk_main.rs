@@ -3,10 +3,8 @@
 //! Mirrors macOS `imk` (CLISources/main.swift, commit 6d9fbc2). When an AI
 //! agent (Claude Code / Cursor / Cline / …) wraps a command with
 //! `imk run --agent -- <cmd>`, this binary asks the daemon to surface a
-//! desktop notification + terminal prompt for explicit fingerprint approval
-//! BEFORE the wrapped command runs. On success the daemon arms a 10-second
-//! sudo pre-auth window so any sudo invoked inside the wrapped command
-//! auto-passes without re-prompting.
+//! desktop review before fingerprint approval. Only one sudo request
+//! in the approved process tree can reuse the touch within ten seconds.
 //!
 //! For now this binary only implements `run --agent` (the P0#1 surface).
 //! `imk list` / `imk get` (cache reads) come in a later iteration.
@@ -60,9 +58,9 @@ fn print_usage(code: i32) -> i32 {
           imk get imk://<cat>/<name>             Print secret value to stdout\n  \
           imk version                            Print version\n\n\
         Notes:\n  \
-          --agent surfaces a desktop notification and terminal prompt; you must\n  \
-          touch the device to approve. On success a 10-second sudo pre-auth\n  \
-          window is armed so any sudo inside COMMAND auto-passes.\n  \
+          --agent requires a desktop dialog. Review all arguments before touching.\n  \
+          One sudo request in the approved process tree may reuse the touch\n  \
+          within 10 seconds on supported kernels.\n  \
           \n  \
           'get' for api/otp categories triggers a fingerprint gate; ssh just\n  \
           returns the cached OpenSSH public key without device contact."
@@ -111,15 +109,14 @@ fn cmd_run(args: &[String]) -> i32 {
         return EXIT_CONFIG;
     }
 
-    let cmd_string = match prepare_agent_command(&cmd_args) {
-        Ok(s) => s,
-        Err(msg) => {
-            eprintln!("imk: {}", msg);
-            return EXIT_USAGE;
-        }
-    };
-
     if is_agent {
+        let cmd_string = match prepare_agent_command(&cmd_args) {
+            Ok(s) => s,
+            Err(msg) => {
+                eprintln!("imk: {}", msg);
+                return EXIT_USAGE;
+            }
+        };
         match request_agent_approval(&cmd_string) {
             ApprovalResult::Approved => {
                 eprintln!("imk: agent command approved");
@@ -193,7 +190,14 @@ fn request_agent_approval(cmd: &str) -> ApprovalResult {
         Err(e) => return ApprovalResult::Error(e),
     };
 
-    eprintln!("imk: touch device to approve [{}]", truncate_for_log(cmd, 80));
+    // Older daemons log unknown request payloads verbatim. Probe without
+    // arguments before sending a command in the new format.
+    match send_request("AGENT_CAPS\n") {
+        Ok(reply) if reply.trim() == "OK:ARGV_V2" => {}
+        Ok(_) => return ApprovalResult::Error("update immurok-daemon for command review".into()),
+        Err(e) => return ApprovalResult::Error(e),
+    }
+    eprintln!("imk: review the full command in the approval dialog");
 
     let stream = match UnixStream::connect(&socket_path) {
         Ok(s) => s,
@@ -205,11 +209,11 @@ fn request_agent_approval(cmd: &str) -> ApprovalResult {
         }
     };
 
-    // 35s server-side timeout + small grace for the network round-trip.
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(40)));
+    // 5s review startup + 35s server-side timeout + small grace for the network round-trip.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(45)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let request = format!("AGENT_APPROVE:{}\n", cmd);
+    let request = format!("AGENT_APPROVE_V2:{}\n", cmd);
     {
         let mut writer = match stream.try_clone() {
             Ok(s) => s,
@@ -249,29 +253,11 @@ fn request_agent_approval(cmd: &str) -> ApprovalResult {
     }
 }
 
-/// Build the one-line command string shown to the user and sent to the
-/// daemon. The socket protocol is line-based, so raw newlines (a multi-line
-/// `bash -c` body) would end the request early and leave the dialog showing
-/// only the first line of what gets run. Control characters are made
-/// visible instead, and the whole thing is bounded so the daemon never has
-/// to truncate it.
+/// Send the exact argv. Joining with spaces loses empty arguments, quoting
+/// and the distinction between literal backslashes and control characters.
 fn prepare_agent_command(cmd_args: &[String]) -> Result<String, String> {
-    let mut out = String::new();
-    for (i, arg) in cmd_args.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        for c in arg.chars() {
-            match c {
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\0' => out.push_str("\\0"),
-                c => out.push(c),
-            }
-        }
-    }
-    // "AGENT_APPROVE:" + command + "\n" must fit the daemon's single read.
-    let overhead = "AGENT_APPROVE:\n".len();
+    let out = serde_json::to_string(cmd_args).map_err(|e| e.to_string())?;
+    let overhead = "AGENT_APPROVE_V2:\n".len();
     if out.len() + overhead >= MAX_REQUEST_BYTES {
         return Err(format!(
             "command too long for agent approval ({} bytes, limit {}); put it in a script file and wrap that instead",
@@ -475,7 +461,7 @@ fn send_request(request: &str) -> Result<String, String> {
     let socket_path = daemon_socket_path()?;
     let stream = UnixStream::connect(&socket_path)
         .map_err(|e| format!("cannot connect to daemon at {} ({})", socket_path, e))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(45)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(40)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     {
@@ -493,16 +479,6 @@ fn send_request(request: &str) -> Result<String, String> {
     Ok(buf)
 }
 
-fn truncate_for_log(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max).collect();
-        out.push('…');
-        out
-    }
-}
-
 #[cfg(test)]
 mod agent_command_tests {
     use super::*;
@@ -511,8 +487,15 @@ mod agent_command_tests {
     fn newlines_in_agent_command_are_escaped_visibly() {
         let args = ["sudo", "bash", "-c", "set -e\ncp a b\r\n"].map(String::from);
         let cmd = prepare_agent_command(&args).unwrap();
-        assert_eq!(cmd, "sudo bash -c set -e\\ncp a b\\r\\n");
+        assert_eq!(serde_json::from_str::<Vec<String>>(&cmd).unwrap(), args);
         assert!(!cmd.contains('\n'));
+    }
+
+    #[test]
+    fn long_argv_preserves_boundaries_and_tail() {
+        let args = vec!["echo".to_owned(), "长".repeat(500), "".into(), "a b".into(), "\\n".into()];
+        let cmd = prepare_agent_command(&args).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<String>>(&cmd).unwrap(), args);
     }
 
     #[test]

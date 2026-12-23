@@ -200,7 +200,7 @@ Notes:
 
 ```bash
 sudo -k && sudo whoami
-# Should pop a GTK dialog or go straight to fingerprint (no re-prompt within the 10s cooldown)
+# Follow the PAM fingerprint prompt.
 ```
 
 If it works, after touching the sensor the terminal immediately prints `root` (the identity sudo elevated to), with no password prompt.
@@ -208,6 +208,6 @@ If it works, after touching the sensor the terminal immediately prints `root` (t
 Test `imk run --agent`:
 
 ```bash
-imk run --agent -- sudo systemctl restart NetworkManager
+imk run --agent -- sudo whoami
 # Pops a single GTK dialog showing the wrapped command; approve with a fingerprint touch
 ```

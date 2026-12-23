@@ -61,10 +61,16 @@ sudo -k && sudo true     # should ask for your fingerprint, not your password
 Bind `immurok-gui --quick-fill` to a keyboard shortcut to pull an OTP code into
 any text field with one touch.
 
-For scripts and AI agents there is `imk`: `imk run --agent -- <command>` shows
-the wrapped command in a dialog and one touch approves every `sudo` and SSH
-signature inside it; `imk get imk://<category>/<name>` reads one stored secret
-the same way. Details and the agent rules file: [imk-skill](https://github.com/immurok/imk-skill).
+For scripts and AI agents, `imk run --agent -- <command>` opens a scrollable
+desktop dialog with the complete argument list. Review the arguments before
+touching the sensor. If the dialog cannot open, the command is denied.
+On kernels with `SO_PEERPIDFD`, one sudo PAM request from a descendant of
+the approved imk process can reuse that touch within 10 seconds.
+Other requests follow normal PAM policy. Upgrade imk, the daemon, the
+session agent and the dialog together.
+
+`imk get imk://<category>/<name>` reads one stored secret.
+See [imk-skill](https://github.com/immurok/imk-skill) for agent integration.
 
 ## Requirements
 

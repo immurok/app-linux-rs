@@ -23,6 +23,9 @@ pub fn request(line: &str) -> String {
             }
         }
     }
+    if line.starts_with("AGENT_APPROVE_V2:") {
+        return format!("AGENT_APPROVE_V2:{MASK}");
+    }
     if let Some(cmd) = line.strip_prefix("AGENT_APPROVE:") {
         return format!("AGENT_APPROVE:{}", command(cmd));
     }

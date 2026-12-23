@@ -185,6 +185,8 @@ pub struct Coordinator {
     // PAM pending auth
     pending_pam: RwLock<Option<tokio::sync::oneshot::Sender<bool>>>,
     pre_auth: RwLock<Option<PreAuth>>,
+    pub agent_grant: RwLock<Option<crate::socket::AgentGrant>>,
+    pub review_ready: broadcast::Sender<u64>,
     // Last time an FP match drove a real auth flow (PAM approve or screen
     // unlock). Used by handle_lock_request to suppress the 0x23 long-press
     // lock that fires 1.6s after every touch rising edge — a successful auth
@@ -193,7 +195,7 @@ pub struct Coordinator {
 
     // 用户会话代理（immurok-session-agent）的出站通道。daemon 以系统用户运行、
     // 没有会话总线也没有显示，所有 UI 都得托它做。None = 没人订阅：那就没有
-    // 窗口，认证本身不受影响 —— 触摸才是门。
+    // 窗口，普通 PAM 仍可认证，agent 审批必须拒绝。
     pub ui_out: RwLock<Option<mpsc::UnboundedSender<String>>>,
     /// 代理报上来的「用户点了取消」。broadcast 是因为 handle_auth 与
     /// handle_agent_approve 都要在各自的 select 里等这一件事。
@@ -282,6 +284,8 @@ impl Coordinator {
             fp_diag_tx: broadcast::channel(64).0,
             pending_pam: RwLock::new(None),
             pre_auth: RwLock::new(None),
+            agent_grant: RwLock::new(None),
+            review_ready: broadcast::channel(4).0,
             last_auth_flow: RwLock::new(None),
             ui_out: RwLock::new(None),
             ui_cancel_tx: broadcast::channel(4).0,
@@ -505,6 +509,7 @@ impl Coordinator {
         info!("Lock request: locking screen");
         // Locking invalidates any preceding pre-auth context.
         *self.pre_auth.write().await = None;
+        *self.agent_grant.write().await = None;
         self.lock_screen().await;
     }
 
@@ -633,8 +638,8 @@ impl Coordinator {
 
     /// Push one line to the session agent.
     ///
-    /// `false` means nobody is subscribed. Callers must treat that as "no UI
-    /// available" and carry on — never as a failure, and never as consent.
+    /// Agent command review requires a subscriber and a matching ready
+    /// message. Other prompts such as ordinary PAM are best effort.
     pub async fn push_ui(&self, line: impl Into<String>) -> bool {
         match self.ui_out.read().await.as_ref() {
             Some(tx) => tx.send(line.into()).is_ok(),

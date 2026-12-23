@@ -1,6 +1,6 @@
 [package]
 name = "immurok-cli"
-version = "0.9.6-beta"
+version = "0.9.7-beta"
 edition = "2021"
 license = "Apache-2.0"
 

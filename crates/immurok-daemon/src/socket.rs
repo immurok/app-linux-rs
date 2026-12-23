@@ -5,6 +5,7 @@
 //! Verifies peer credentials via `SO_PEERCRED` (accept root or current user).
 //! Dispatches parsed requests to handler functions and returns serialized responses.
 
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -414,11 +415,22 @@ async fn handle_client(
         return Ok(());
     }
 
-    // AGENT_APPROVE:<command-string> — pre-execution approval for agent-
-    // wrapped commands. The command may legitimately contain ':' so we
-    // strip the prefix instead of going through the colon-split parser.
-    if let Some(cmd) = line.strip_prefix("AGENT_APPROVE:") {
-        let resp = handle_agent_approve(&coord, cmd, &mut stream).await;
+    if line == "AGENT_CAPS" {
+        let _ = stream.write_all(b"OK:ARGV_V2\n").await;
+        return Ok(());
+    }
+
+    // Only the versioned protocol preserves argv boundaries. Unlike PAM,
+    // imk always terminates the request; never approve a partial read.
+    if line.starts_with("AGENT_APPROVE:") || line.starts_with("AGENT_APPROVE_V2:") {
+        let resp = match line.strip_prefix("AGENT_APPROVE_V2:") {
+            None => Response::Error("UPDATE_IMK".into()),
+            Some(json) if buf[..n].ends_with(b"\n") => match review_command(json) {
+                Some(cmd) => handle_agent_approve(&coord, &cmd, &mut stream).await,
+                None => Response::Error("INVALID_ARGV".into()),
+            },
+            _ => Response::Error("INCOMPLETE_REQUEST".into()),
+        };
         let wire = format!("{}\n", serialize_response(&resp));
         let _ = stream.write_all(wire.as_bytes()).await;
         return Ok(());
@@ -470,7 +482,9 @@ async fn serve_session_agent(
 ) -> Result<(), String> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mine = tx.clone();
-    *coord.ui_out.write().await = Some(tx);
+    if coord.ui_out.write().await.replace(tx).is_some() {
+        let _ = coord.ui_cancel_tx.send(());
+    }
     info!("Session agent subscribed (uid {})", peer_uid);
 
     // Re-send the ssh_takeover intent on every subscribe: the agent may have
@@ -493,6 +507,11 @@ async fn serve_session_agent(
                 Ok(n) => {
                     for l in String::from_utf8_lossy(&buf[..n]).lines() {
                         match l.trim() {
+                            msg if msg.starts_with("UI:READY:") => {
+                                if let Ok(id) = msg["UI:READY:".len()..].parse::<u64>() {
+                                    let _ = coord.review_ready.send(id);
+                                }
+                            }
                             "UI:CANCEL" => {
                                 info!("Session agent: user cancelled");
                                 let _ = coord.ui_cancel_tx.send(());
@@ -509,6 +528,7 @@ async fn serve_session_agent(
     let mut guard = coord.ui_out.write().await;
     if guard.as_ref().is_some_and(|t| t.same_channel(&mine)) {
         *guard = None;
+        let _ = coord.ui_cancel_tx.send(());
         info!("Session agent disconnected");
     }
     Ok(())
@@ -830,6 +850,14 @@ async fn handle_auth(
         return Response::Deny("NOT_PAIRED".into());
     }
 
+    // Match the kernel-reported PAM peer under the same lock as consumption.
+    if let Some(pid) = peer_pid_of(stream) {
+        if AgentGrant::consume(&mut *coord.agent_grant.write().await, service, pid) {
+            info!("AUTH approved via one-shot agent grant: service={}", service);
+            return Response::Ok("PRE_AUTH".into());
+        }
+    }
+
     // 4. Race between BLE AUTH_REQUEST and proactive FP match (0x21).
     //    GDM sends PAM auth immediately on lock — if the user touches the sensor,
     //    the 0x21 notification arrives via on_fp_match() which can approve the
@@ -839,11 +867,6 @@ async fn handle_auth(
         let s = service.to_lowercase();
         s.contains("gdm") || s.contains("login") || s == "polkit-1"
     };
-    // The prompt lives in the user's session now. Subscribe to cancels before
-    // asking for the dialog so a fast click cannot slip through the gap.
-    let mut ui_cancel = coord.ui_cancel_tx.subscribe();
-    let showing_ui = is_graphical && coord.push_ui("UI:DIALOG:AUTH").await;
-
     // Set up pending_pam so on_fp_match() can approve us via 0x21.
     // Refuse if another AUTH is already in flight — overwriting would
     // route the next FP match to the wrong PAM request and hang the
@@ -851,11 +874,13 @@ async fn handle_auth(
     let (pending_tx, pending_rx) = tokio::sync::oneshot::channel::<bool>();
     if !coord.try_set_pending_pam(pending_tx).await {
         warn!("AUTH busy: another auth in flight (user={} service={})", user, service);
-        if showing_ui {
-            coord.push_ui("UI:DISMISS").await;
-        }
         return Response::Error("BUSY".into());
     }
+
+    // The prompt lives in the user's session now. Subscribe to cancels before
+    // asking for the dialog so a fast click cannot slip through the gap.
+    let mut ui_cancel = coord.ui_cancel_tx.subscribe();
+    let showing_ui = is_graphical && coord.push_ui("UI:DIALOG:AUTH").await;
 
     let auth_fut = coord.ble_auth_request();
     let pending_fut = pending_rx;
@@ -1483,16 +1508,82 @@ async fn handle_factory_reset(coord: &Arc<Coordinator>) -> Response {
 
 // ── AGENT_APPROVE ────────────────────────────────────────────
 
-/// Pre-execution approval for `imk run --agent -- <cmd>`. Surfaces the
-/// command to the user (desktop notification + the imk-side terminal
-/// prompt), waits for fingerprint, then arms a 10-second sudo pre-auth
-/// window. Required because firmware's CMD_AUTH_REQUEST (used by sudo
-/// PAM) unconditionally re-enters the FP gate even when FP_CAT_AUTH
-/// cooldown is active — without this software window, every wrapped
-/// sudo would prompt for a second touch right after AGENT_APPROVE.
-/// 10s is tight enough that `sudo -k` outside the launch burst
-/// restores fresh-fingerprint behavior. Mirrors macOS
-/// PAMSocketServer's handleAgentApprove.
+fn review_command(json: &str) -> Option<String> {
+    let argv: Vec<String> = serde_json::from_str(json).ok()?;
+    if argv.first()?.is_empty() || argv.iter().any(|arg| arg.contains('\0')) {
+        return None;
+    }
+    // Debug string quoting makes tabs, bidi controls, backslashes and empty
+    // arguments visible. Reject oversized renderings instead of clipping.
+    let cmd = argv.iter().map(|arg| format!("{arg:?}")).collect::<Vec<_>>().join(" ");
+    (cmd.len() <= MAX_REQUEST_BYTES).then_some(cmd)
+}
+
+/// Separate from reusable screen-unlock grants and diagnostic PID claims.
+/// SO_PEERPIDFD pins the actual socket peer even if its PID gets recycled.
+/// Older kernels fall back to a fresh PAM touch.
+pub(crate) struct AgentGrant {
+    pid: u32,
+    peer: OwnedFd,
+    deadline: std::time::Instant,
+}
+
+impl AgentGrant {
+    fn for_peer(stream: &UnixStream) -> Option<Self> {
+        let pid = peer_pid_of(stream)?;
+        let mut fd: libc::c_int = -1;
+        let mut len = std::mem::size_of_val(&fd) as libc::socklen_t;
+        // SAFETY: getsockopt writes one newly owned pidfd on success.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERPIDFD,
+                (&mut fd as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 || fd < 0 {
+            return None;
+        }
+        Some(Self {
+            pid,
+            peer: unsafe { OwnedFd::from_raw_fd(fd) },
+            deadline: std::time::Instant::now() + Duration::from_secs(10),
+        })
+    }
+
+    fn live(&self) -> bool {
+        let mut poll = libc::pollfd {
+            fd: self.peer.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // A pidfd becomes readable at exit. Errors also fail closed.
+        unsafe { libc::poll(&mut poll, 1, 0) == 0 }
+    }
+
+    fn consume(slot: &mut Option<Self>, service: &str, mut pid: u32) -> bool {
+        let Some(grant) = slot.as_ref() else { return false };
+        if !matches!(service, "sudo" | "sudo_local" | "sudo-i") {
+            return false;
+        }
+        for _ in 0..12 {
+            let Some(parent) = read_ppid(pid) else { break };
+            if parent == grant.pid {
+                let valid = grant.live() && std::time::Instant::now() < grant.deadline;
+                *slot = None;
+                return valid;
+            }
+            if parent <= 1 {
+                break;
+            }
+            pid = parent;
+        }
+        false
+    }
+}
+
 async fn handle_agent_approve(
     coord: &Arc<Coordinator>,
     cmd: &str,
@@ -1507,9 +1598,6 @@ async fn handle_agent_approve(
         coord.record_agent_claim(pid, cmd).await;
     }
 
-    if cmd.is_empty() {
-        return Response::Error("EMPTY_COMMAND".into());
-    }
     if !coord.is_connected.load(Ordering::Relaxed) {
         warn!("AGENT_APPROVE rejected — device not connected");
         return Response::Error("NOT_CONNECTED".into());
@@ -1519,7 +1607,7 @@ async fn handle_agent_approve(
         return Response::Error("NOT_VERIFIED".into());
     }
     // Same as AUTH: with no pairing nothing has proven the peer, and an
-    // approval here arms a sudo pre-auth window.
+    // approval here can issue a one-shot sudo grant.
     if coord.pairing.read().await.is_none() {
         warn!("AGENT_APPROVE rejected — no pairing data");
         return Response::Error("NOT_PAIRED".into());
@@ -1533,12 +1621,27 @@ async fn handle_agent_approve(
         return Response::Error("BUSY".into());
     }
 
-    // The dialog (wrapped command pill + countdown + Cancel) is rendered by
-    // the session agent; 30s matches the device's FP gate window, and the
-    // daemon's own 35s sleep below is safety margin. No agent subscribed
-    // means no window — the touch is still the gate.
+    // Reserve the PAM slot while the UI starts. A touch before the full
+    // command is mapped must never become an approval.
+    let mut pending_rx = pending_rx;
     let mut ui_cancel = coord.ui_cancel_tx.subscribe();
-    let showing_ui = coord.push_ui(format!("UI:DIALOG:AGENT:30:{}", cmd)).await;
+    let mut ready = coord.review_ready.subscribe();
+    let id = rand::random::<u64>();
+    let sent = coord.push_ui(format!("UI:REVIEW:{id}:{cmd}")).await;
+    let shown = sent && tokio::select! {
+        biased;
+        _ = ui_cancel.recv() => false,
+        _ = &mut pending_rx => false,
+        msg = ready.recv() => msg.ok() == Some(id),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => false,
+    };
+    if !shown {
+        if sent {
+            coord.push_ui("UI:DISMISS").await;
+        }
+        coord.deny_pending_pam().await;
+        return Response::Error("REVIEW_UNAVAILABLE".into());
+    }
 
     // Race AUTH_REQUEST (drives the device's FP gate) against on_fp_match
     // resolving the pending channel directly (when the user touches before
@@ -1549,6 +1652,16 @@ async fn handle_agent_approve(
     let mut disconnect_buf = [0u8; 1];
     let mut protocol_error = false;
     let result = tokio::select! {
+        biased;
+        _ = ui_cancel.recv() => {
+            // The user hit Cancel (or closed the window) in their session.
+            // notify_one() reaches the in-flight AuthRequest's select loop —
+            // a regular ble_send would queue behind the parked auth and never
+            // reach the device, defeating the point of cancelling.
+            info!("AGENT_APPROVE cancelled by user");
+            coord.auth_dialog_cancel.notify_one();
+            false
+        }
         ble_result = auth_fut => match ble_result {
             Ok(true) => true,
             Ok(false) => {
@@ -1579,15 +1692,6 @@ async fn handle_agent_approve(
                 }
             }
         }
-        Ok(_) = ui_cancel.recv(), if showing_ui => {
-            // The user hit Cancel (or closed the window) in their session.
-            // notify_one() reaches the in-flight AuthRequest's select loop —
-            // a regular ble_send would queue behind the parked auth and never
-            // reach the device, defeating the point of cancelling.
-            info!("AGENT_APPROVE cancelled by user");
-            coord.auth_dialog_cancel.notify_one();
-            false
-        }
         _ = tokio::time::sleep(Duration::from_secs(35)) => {
             info!("AGENT_APPROVE timeout (35s)");
             coord.auth_dialog_cancel.notify_one();
@@ -1596,9 +1700,7 @@ async fn handle_agent_approve(
     };
 
     // Always take the dialog down on the way out.
-    if showing_ui {
-        coord.push_ui("UI:DISMISS").await;
-    }
+    coord.push_ui("UI:DISMISS").await;
 
     coord.deny_pending_pam().await;
 
@@ -1607,21 +1709,7 @@ async fn handle_agent_approve(
     }
 
     if result {
-        // 10s sudo pre-auth bridge: covers the latency between
-        // AGENT_APPROVE returning and the wrapped command's sudo
-        // hitting PAM. Firmware's FP_CAT_AUTH cooldown does NOT
-        // short-circuit IMMUROK_CMD_AUTH_REQUEST (hidkbd.c:4564
-        // unconditionally fp_gate_enter()s — unlike KEY_SIGN which
-        // checks cooldown at hidkbd.c:4920), so without this window
-        // sudo PAM would always re-prompt for fingerprint right
-        // after the user just touched for AGENT_APPROVE.
-        // 10s is tight enough that `sudo -k` issued outside the
-        // launch burst restores fresh-fingerprint behavior.
-        coord.set_pre_auth(
-            Duration::from_secs(10),
-            &["sudo", "sudo_local", "sudo-i"],
-        ).await;
-        info!("AGENT_APPROVE approved: 10s sudo pre-auth armed");
+        *coord.agent_grant.write().await = AgentGrant::for_peer(stream);
         Response::Ok("APPROVED".into())
     } else {
         Response::Deny("REJECTED".into())
@@ -2337,6 +2425,81 @@ mod request_line_tests {
         assert_eq!(logged, "KEY:IMPORT:********");
         let logged = redact::request("AGENT_APPROVE:TOKEN=s3cret /usr/bin/curl -H 'Authorization: Bearer abc' x");
         assert_eq!(logged, "AGENT_APPROVE:TOKEN=******** curl ********");
+    }
+
+    #[test]
+    fn review_preserves_tail_and_escapes_ambiguous_arguments() {
+        let long = "长".repeat(1000);
+        let json = serde_json::json!(["echo", long, "", "a b", "\n", "\\n", "\u{202e}", "END"]);
+        let cmd = review_command(&json.to_string()).unwrap();
+        assert!(cmd.contains(&long));
+        assert!(cmd.ends_with(r#""" "a b" "\n" "\\n" "\u{202e}" "END""#));
+        assert!(review_command("[]").is_none());
+        assert!(review_command(r#"["echo","unfinished"#).is_none());
+        assert!(review_command(&serde_json::json!(["a".repeat(MAX_REQUEST_BYTES)]).to_string()).is_none());
+        assert_eq!(redact::request(&format!("AGENT_APPROVE_V2:{json}")), "AGENT_APPROVE_V2:********");
+    }
+
+    #[tokio::test]
+    async fn review_requires_matching_ready_before_ble() {
+        let (tx, mut ble) = tokio::sync::mpsc::channel(2);
+        let coord = Coordinator::new(tx, Path::new("/tmp").to_owned());
+        coord.is_connected.store(true, Ordering::Relaxed);
+        coord.is_device_verified.store(true, Ordering::Relaxed);
+        *coord.pairing.write().await = Some(immurok_common::types::PairingData {
+            device_uuid: String::new(),
+            shared_key: [0; 32],
+            paired_at: String::new(),
+        });
+        let (mut stream, _peer) = UnixStream::pair().unwrap();
+        let cmd = "\"echo\" \"END\"";
+        let result = handle_agent_approve(&coord, cmd, &mut stream).await;
+        assert!(matches!(result, Response::Error(_)));
+        assert!(ble.try_recv().is_err());
+
+        for matching in [false, true] {
+            let (tx, mut ui) = tokio::sync::mpsc::unbounded_channel();
+            *coord.ui_out.write().await = Some(tx);
+            let respond = async {
+                let message = ui.recv().await.unwrap();
+                assert!(message.ends_with(cmd));
+                let id = message.split(':').nth(2).unwrap().parse::<u64>().unwrap();
+                assert!(ble.try_recv().is_err());
+                coord.review_ready.send(if matching { id } else { !id }).unwrap();
+                if matching {
+                    let Some(crate::coordinator::BleCommand::AuthRequest { reply }) = ble.recv().await else {
+                        panic!("expected fingerprint request");
+                    };
+                    reply.send(Ok(true)).unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(handle_agent_approve(&coord, cmd, &mut stream), respond);
+            assert_eq!(matches!(result, Response::Ok(_)), matching);
+            assert!(ble.try_recv().is_err());
+            assert_eq!(ui.recv().await.as_deref(), Some("UI:DISMISS"));
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_grant_is_descendant_only_one_shot_and_expires() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let mut slot = AgentGrant::for_peer(&stream);
+        // Kernels without SO_PEERPIDFD intentionally issue no grant.
+        if slot.is_none() {
+            assert!(!AgentGrant::consume(&mut slot, "sudo", std::process::id()));
+            return;
+        }
+        let mut child = std::process::Command::new("sleep").arg("3").spawn().unwrap();
+        let pid = child.id();
+        assert!(!AgentGrant::consume(&mut slot, "sudo", std::process::id()));
+        assert!(!AgentGrant::consume(&mut slot, "login", pid));
+        assert!(AgentGrant::consume(&mut slot, "sudo", pid));
+        assert!(!AgentGrant::consume(&mut slot, "sudo", pid));
+        slot = AgentGrant::for_peer(&stream);
+        slot.as_mut().unwrap().deadline = std::time::Instant::now();
+        assert!(!AgentGrant::consume(&mut slot, "sudo-i", pid));
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

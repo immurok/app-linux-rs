@@ -9,8 +9,8 @@ immurok fingerprint authentication dialog - launched by the daemon when it recei
 Two modes:
   Default (no arguments): generic PAM fingerprint dialog (triggered by passive AUTH
   flows such as gdm-password / login / polkit-1), showing only "Touch fingerprint".
-  --agent --command STR [--timeout 30]: invoked proactively by imk run --agent;
-  shows the wrapped command pill plus a countdown progress bar so the user can
+  --agent --review-stdin [--timeout 30]: invoked proactively by imk run --agent;
+  shows the full command plus a countdown progress bar so the user can
   clearly understand the authorization scope.
 
 Exit semantics:
@@ -29,15 +29,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, GLib, Gtk, Pango
-
-
-def _truncate(text: str, limit: int = 300) -> str:
-    """Normalize to one line and truncate overlong commands so the pill does not overflow the window"""
-    text = text.replace("\n", " ").replace("\r", " ").strip()
-    if len(text) > limit:
-        return text[:limit] + "…"
-    return text
+from gi.repository import Adw, Gdk, GLib, Gtk
 
 
 class AuthDialog(Adw.Application):
@@ -55,7 +47,7 @@ class AuthDialog(Adw.Application):
     def do_activate(self) -> None:
         win = Adw.Window(application=self, title="immurok")
         win.set_default_size(560 if self.agent_mode else 340, -1)
-        win.set_resizable(False)
+        win.set_resizable(self.agent_mode)
         win.connect("close-request", lambda _: self._on_cancel())
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -90,7 +82,7 @@ class AuthDialog(Adw.Application):
 
         # Prompt text
         body_text = (
-            "The agent is requesting permission to run a command. Touch fingerprint to approve:"
+            "Review all arguments before touching the sensor. Scroll to see the full command. One sudo request in this process tree may reuse your approval within 10 seconds."
             if self.agent_mode
             else "Touch the fingerprint sensor to authenticate"
         )
@@ -101,31 +93,26 @@ class AuthDialog(Adw.Application):
         body.set_max_width_chars(40)
         content.append(body)
 
-        # In agent mode: command pill (card-styled box with monospace label).
-        # Wraps up to 5 lines so long commands stay readable; only past that
-        # does the last line ellipsize (on top of the 300-char hard truncate).
-        if self.agent_mode and self.command:
-            frame = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-            frame.add_css_class("card")
-            frame.set_halign(Gtk.Align.FILL)
-            frame.set_hexpand(True)
-
-            inner = Gtk.Label(label=_truncate(self.command))
-            inner.set_selectable(True)
-            inner.set_wrap(True)
-            inner.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-            inner.set_lines(5)
-            inner.set_ellipsize(Pango.EllipsizeMode.END)
-            inner.set_max_width_chars(60)
-            inner.set_xalign(0.0)
-            inner.set_hexpand(True)
-            inner.add_css_class("monospace")
-            inner.set_margin_top(8)
-            inner.set_margin_bottom(8)
-            inner.set_margin_start(14)
-            inner.set_margin_end(14)
-            frame.append(inner)
-            content.append(frame)
+        if self.agent_mode:
+            view = Gtk.TextView(editable=False, monospace=True, wrap_mode=Gtk.WrapMode.CHAR)
+            view.set_left_margin(12)
+            view.set_right_margin(12)
+            view.set_top_margin(8)
+            view.set_bottom_margin(8)
+            buffer = view.get_buffer()
+            buffer.set_text(self.command)
+            if not self.command or buffer.get_text(*buffer.get_bounds(), True) != self.command:
+                self.quit()
+                return
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_min_content_height(180)
+            scroll.set_vexpand(True)
+            scroll.set_child(view)
+            scroll.add_css_class("card")
+            content.append(scroll)
+            # The session agent relays readiness only after the complete
+            # buffer is attached to a mapped window.
+            win.connect("map", lambda _: print("READY", flush=True))
 
         # Spinner (always running)
         spinner = Gtk.Spinner(spinning=True)
@@ -244,8 +231,8 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="immurok auth dialog")
     p.add_argument("--agent", action="store_true",
                    help="agent approval mode (show command + countdown)")
-    p.add_argument("--command", default="",
-                   help="wrapped command string (agent mode only)")
+    p.add_argument("--review-stdin", action="store_true",
+                   help="read the complete command from stdin")
     p.add_argument("--timeout", type=int, default=30,
                    help="countdown seconds (default 30)")
     return p.parse_args()
@@ -261,9 +248,12 @@ def main() -> None:
     if Gdk.Display.get_default() is None:
         print("immurok-auth-dialog: cannot open a display", file=sys.stderr)
         sys.exit(EXIT_NO_DISPLAY)
+    command = sys.stdin.buffer.read().decode("utf-8") if args.review_stdin else ""
+    if args.agent and not command:
+        sys.exit(1)
     app = AuthDialog(
         agent_mode=args.agent,
-        command=args.command,
+        command=command,
         timeout=args.timeout,
     )
     app.run([])

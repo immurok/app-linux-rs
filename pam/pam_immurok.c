@@ -24,6 +24,7 @@
 #include <syslog.h>
 #include <time.h>
 #include <signal.h>
+#include <termios.h>
 #include <sys/signalfd.h>
 
 #define PAM_SM_AUTH
@@ -165,6 +166,8 @@ static int connect_timeout(int sock, const struct sockaddr_un *addr, int timeout
     return rc < 0 ? -1 : 0;
 }
 
+static int wait_for_reply(pam_handle_t *pamh, const char *user, int sock, int timeout_sec);
+
 /* Send authentication request to immurok-daemon and wait for response
  * with animated spinner on the terminal */
 static int authenticate_via_socket(pam_handle_t *pamh, const char *user,
@@ -172,8 +175,6 @@ static int authenticate_via_socket(pam_handle_t *pamh, const char *user,
     int sock;
     struct sockaddr_un addr;
     char request[BUFFER_SIZE];
-    char response[BUFFER_SIZE];
-    ssize_t n;
     struct stat dir_st;
     struct timeval tv;
 
@@ -221,20 +222,43 @@ static int authenticate_via_socket(pam_handle_t *pamh, const char *user,
         return PAM_AUTH_ERR;
     }
 
+    int result = wait_for_reply(pamh, user, sock, timeout_sec);
+    close(sock);
+    return result;
+}
+
+/* Use the foreground controlling terminal only. Leave ISIG enabled so
+ * Ctrl+C still takes the signalfd path. Do not flush input on entry:
+ * a key typed while the daemon was connecting should cancel too. */
+static int begin_key_wait(int fd, struct termios *saved) {
+    if (tcgetpgrp(fd) != getpgrp() || tcgetattr(fd, saved) < 0)
+        return -1;
+    struct termios mode = *saved;
+    mode.c_lflag &= ~(ICANON | ECHO | ECHONL);
+    mode.c_cc[VMIN] = 1;
+    mode.c_cc[VTIME] = 0;
+    return tcsetattr(fd, TCSANOW, &mode);
+}
+
+/* The caller owns the connected socket and closes it on every outcome. */
+static int wait_for_reply(pam_handle_t *pamh, const char *user, int sock, int timeout_sec) {
+    char response[BUFFER_SIZE];
+    ssize_t n;
+    struct timeval tv;
+
     /* Animate spinner while waiting for response. Also monitor the
      * controlling terminal for any keypress (fall back to password) and a
      * signalfd for SIGINT (Ctrl+C — same "cancel FP, fall to password"
      * behaviour). */
     FILE *tty = open_tty();
-    int tty_rd = open("/dev/tty", O_RDONLY | O_NONBLOCK);
+    int tty_rd = open("/dev/tty", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    struct termios saved_tty;
     int frame = 0;
     struct immurok_reply_state reply;
     immurok_reply_init(&reply);
     time_t start = time(NULL);
     int result = PAM_AUTH_ERR;
     int nfds = sock + 1;
-    if (tty_rd >= 0 && tty_rd >= nfds)
-        nfds = tty_rd + 1;
 
     /* Catch Ctrl+C via signalfd rather than a sigaction() handler. A handler
      * would be a function pointer INTO this module; libpam dlclose()s the
@@ -247,10 +271,28 @@ static int authenticate_via_socket(pam_handle_t *pamh, const char *user,
     sigset_t sigint_set, old_mask;
     sigemptyset(&sigint_set);
     sigaddset(&sigint_set, SIGINT);
-    int have_mask = (sigprocmask(SIG_BLOCK, &sigint_set, &old_mask) == 0);
+    /* Defer termination/job control until the tty has been restored. Only
+     * consume SIGINT; the host gets the other signals with its original mask. */
+    sigset_t blocked = sigint_set;
+    const int deferred[] = { SIGQUIT, SIGTSTP, SIGHUP, SIGTERM };
+    if (tty_rd >= 0) {
+        for (size_t i = 0; i < sizeof(deferred) / sizeof(deferred[0]); i++)
+            sigaddset(&blocked, deferred[i]);
+    }
+    int have_mask = (sigprocmask(SIG_BLOCK, &blocked, &old_mask) == 0);
     int sfd = signalfd(-1, &sigint_set, SFD_NONBLOCK | SFD_CLOEXEC);
     if (sfd >= 0 && sfd >= nfds)
         nfds = sfd + 1;
+
+    if (tty_rd >= 0) {
+        if (!have_mask || sfd < 0 || begin_key_wait(tty_rd, &saved_tty) < 0) {
+            close(tty_rd);
+            tty_rd = -1;
+            goto cleanup;
+        }
+        if (tty_rd >= nfds)
+            nfds = tty_rd + 1;
+    }
 
     while (1) {
         /* Check timeout */
@@ -300,6 +342,22 @@ static int authenticate_via_socket(pam_handle_t *pamh, const char *user,
             }
             break;
         }
+        if (tty_rd >= 0) {
+            sigset_t pending;
+            int cancel = ready > 0 && FD_ISSET(tty_rd, &fds);
+            if (sigpending(&pending) == 0) {
+                for (size_t i = 0; i < sizeof(deferred) / sizeof(deferred[0]); i++) {
+                    if (!sigismember(&old_mask, deferred[i]) && sigismember(&pending, deferred[i]))
+                        cancel = 1;
+                }
+            }
+            /* A key wins even if the daemon replied in the same select.
+             * Cleanup discards the entire paste, including partial lines. */
+            if (cancel) {
+                if (tty) fprintf(tty, ANSI_ERASE_LINE);
+                break;
+            }
+        }
         if (ready > 0 && FD_ISSET(sock, &fds)) {
             enum immurok_reply verdict;
             n = recv(sock, response, sizeof(response), 0);
@@ -314,18 +372,21 @@ static int authenticate_via_socket(pam_handle_t *pamh, const char *user,
             spinner_result(tty, result == PAM_SUCCESS);
             break;
         }
-        if (ready > 0 && tty_rd >= 0 && FD_ISSET(tty_rd, &fds)) {
-            /* Any keypress on tty — cancel and fall back to password */
-            char discard[64];
-            (void)read(tty_rd, discard, sizeof(discard));
-            if (tty) {
-                fprintf(tty, ANSI_ERASE_LINE);
-            }
-            break;
-        }
         /* ready == 0: timeout, continue animation */
     }
 
+cleanup:
+    if (tty_rd >= 0) {
+        int rc;
+        do {
+            rc = tcsetattr(tty_rd, TCSAFLUSH, &saved_tty);
+        } while (rc < 0 && errno == EINTR);
+        if (rc < 0) {
+            pam_syslog(pamh, LOG_ERR, "Failed to restore terminal: %s", strerror(errno));
+            result = PAM_AUTH_ERR;
+        }
+        close(tty_rd);
+    }
     /* Tear down the signalfd and restore the host's original signal mask.
      * No handler was installed, so nothing points into this module after we
      * return — safe for libpam to dlclose() us in pam_end(). */
@@ -333,8 +394,6 @@ static int authenticate_via_socket(pam_handle_t *pamh, const char *user,
     if (have_mask) sigprocmask(SIG_SETMASK, &old_mask, NULL);
 
     if (tty) fclose(tty);
-    if (tty_rd >= 0) close(tty_rd);
-    close(sock);
     return result;
 }
 

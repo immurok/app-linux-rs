@@ -11,6 +11,7 @@
 /pam/test_fp_policy
 /pam/test_socket_trust
 /pam/test_auth_reply
+/pam/test_tty_wait
 
 # Python bytecode from scripts/ (ble-notify-helper, immurok-auth-dialog)
 __pycache__/
