@@ -3,7 +3,18 @@
 All notable changes to the immurok Linux companion (daemon, CLI/TUI and PAM
 module) are documented here. Versions follow the workspace crate version.
 
-## 0.9.6-beta — 2026-12-17
+## 0.9.6 — 2026-12-23
+
+This stable release contains the same application code as 0.9.6-beta.
+
+### Known limitations
+
+- Avoid `imk run --agent` for untrusted commands in this version. The dialog
+  can truncate arguments, and sudo approval can extend beyond the intended
+  process. Version 0.9.7-beta addresses both issues.
+- At a terminal fingerprint prompt, avoid typing until the password prompt
+  appears. Input can carry over to the shell ([#43](https://github.com/immurok/app-linux-rs/issues/43)).
+  The fix is included in 0.9.7-beta.
 
 ### Security
 
