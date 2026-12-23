@@ -30,7 +30,7 @@ use immurok_common::protocol::*;
 use immurok_common::security;
 use immurok_common::types::{EnrollEvent, PairProgress, PairingData};
 
-use crate::coordinator::{BleCommand, BleResult, Coordinator, KeyCacheUpdate};
+use crate::coordinator::{BleCommand, BleResult, CommandFailure, Coordinator, KeyCacheUpdate};
 use crate::keystore;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -1786,8 +1786,8 @@ async fn send_command_inner(
     timeout_secs: u64,
 ) -> Result<Vec<u8>, String> {
     send_command_with_cancel(
-        helper, state, coordinator, notify_rx, cmd, payload, timeout_secs, None,
-    ).await
+        helper, state, coordinator, notify_rx, cmd, payload, timeout_secs, std::future::pending(),
+    ).await.map_err(|error| error.message)
 }
 
 async fn send_command_with_cancel(
@@ -1798,8 +1798,8 @@ async fn send_command_with_cancel(
     cmd: u8,
     payload: &[u8],
     timeout_secs: u64,
-    request: Option<&mut oneshot::Sender<BleResult>>,
-) -> Result<Vec<u8>, String> {
+    cancelled: impl std::future::Future<Output = ()>,
+) -> Result<Vec<u8>, CommandFailure> {
     let mut packet = Vec::with_capacity(2 + payload.len());
     packet.push(cmd);
     packet.push(payload.len() as u8);
@@ -1816,61 +1816,49 @@ async fn send_command_with_cancel(
 
     if let Err(error) = helper.cmd_write(&packet).await {
         state.pending_response.take();
-        return Err(error);
+        return Err(CommandFailure { message: error, write_confirmed: false });
     }
 
     // Inner loop: process notifications while waiting for our response
     // Finish the helper's write exchange before observing cancellation so its
     // write acknowledgement cannot be mistaken for the cancel write's result.
-    let cancelled = async {
-        match request {
-            Some(reply) => reply.closed().await,
-            None => std::future::pending().await,
-        }
-    };
     tokio::pin!(cancelled);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     loop {
         tokio::select! {
             _ = &mut cancelled => {
                 state.pending_response.take();
-                return Err(format!("cancelled: 0x{:02x}", cmd));
+                return Err(CommandFailure { message: format!("cancelled: 0x{cmd:02x}"), write_confirmed: true });
             }
             result = &mut rx => {
-                return result.map_err(|_| format!("response dropped: 0x{:02x}", cmd));
+                return result.map_err(|_| CommandFailure {
+                    message: format!("response dropped: 0x{cmd:02x}"), write_confirmed: true,
+                });
             }
             Some(data) = notify_rx.recv() => {
                 route_notification(&data, state, coordinator, helper).await;
             }
             _ = tokio::time::sleep_until(deadline) => {
                 state.pending_response.take();
-                return Err(format!("timeout: 0x{:02x}", cmd));
+                return Err(CommandFailure { message: format!("timeout: 0x{cmd:02x}"), write_confirmed: true });
             }
         }
     }
 }
 
-/// Marks `coordinator.gate_active` for exactly as long as the BLE worker is
-/// parked in the gate wait loop below — i.e. exactly as long as there is a
-/// waiter registered on `coordinator.gate_cancel`.
-///
-/// A guard rather than plain stores because the loop has several exits
-/// (resolved / cancelled / timeout / `?` on an await inside
-/// `route_notification`): leaving the flag set would make the next
-/// `GATE:CANCEL` fire `notify_one()` with nobody waiting, and the stored
-/// permit would cancel a later, unrelated gate.
-struct GateActiveGuard<'a>(&'a Arc<Coordinator>);
+struct GateActiveGuard<'a>(&'a Coordinator);
 
 impl GateActiveGuard<'_> {
-    fn arm(coordinator: &Arc<Coordinator>) -> GateActiveGuard<'_> {
-        coordinator.gate_active.store(true, Ordering::SeqCst);
-        GateActiveGuard(coordinator)
+    fn arm(coordinator: &Coordinator, cmd: u8) -> (GateActiveGuard<'_>, oneshot::Receiver<()>) {
+        let (cancel, cancelled) = oneshot::channel();
+        *coordinator.active_gate_cancel.lock().unwrap() = Some((cmd, cancel));
+        (GateActiveGuard(coordinator), cancelled)
     }
 }
 
 impl Drop for GateActiveGuard<'_> {
     fn drop(&mut self) {
-        self.0.gate_active.store(false, Ordering::SeqCst);
+        self.0.active_gate_cancel.lock().unwrap().take();
     }
 }
 
@@ -1882,14 +1870,21 @@ async fn send_fp_gated_inner(
     notify_rx: &mut mpsc::Receiver<Vec<u8>>,
     cmd: u8,
     payload: &[u8],
+    reply: &mut oneshot::Sender<BleResult>,
 ) -> BleResult {
-    let rsp = match send_command_inner(
-        helper, state, coordinator, notify_rx, cmd, payload, BLE_COMMAND_TIMEOUT_SECS,
+    let (_gate, mut cancelled) = GateActiveGuard::arm(coordinator, cmd);
+    let rsp = match send_command_with_cancel(
+        helper, state, coordinator, notify_rx, cmd, payload, BLE_COMMAND_TIMEOUT_SECS, async {
+            tokio::select! {
+                _ = reply.closed() => {},
+                _ = &mut cancelled => {},
+            }
+        },
     ).await {
         Ok(rsp) => rsp,
         Err(error) => {
             helper.cancel_legacy_gate().await;
-            return Err(error);
+            return Err(error.message);
         }
     };
     if rsp.is_empty() { return Err("empty response".into()); }
@@ -1920,13 +1915,6 @@ async fn send_fp_gated_inner(
     state.auth_failures = 0;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(BLE_FP_GATE_TIMEOUT_SECS);
-    // Armed for the wait loop: over this span a `gate_cancel` notification
-    // is guaranteed to be picked up — a `notify_one` that lands while the
-    // select body runs is stored as a permit and consumed by the next
-    // iteration's `notified()`. `handle_gate_cancel` /
-    // `handle_fp_enroll_cancel` key off this flag; the guard clears it on
-    // every exit (cancel / timeout / resolved / error).
-    let _gate_active = GateActiveGuard::arm(coordinator);
     let gate_result = loop {
         tokio::select! {
             result = &mut gate_rx => {
@@ -1940,7 +1928,10 @@ async fn send_fp_gated_inner(
             // parked here, so a GATE_CANCEL submitted via BleCommand would
             // queue behind us. Fire it on the wire directly through the
             // helper and treat the gate as a failure.
-            _ = coordinator.gate_cancel.notified() => {
+            _ = async { tokio::select! {
+                _ = reply.closed() => {},
+                _ = &mut cancelled => {},
+            } } => {
                 info!("FP-gate cancelled by caller");
                 state.gate_tx.take();
                 state.gate_pending = false;
@@ -1970,14 +1961,18 @@ async fn send_routing_write(
     coordinator: &Arc<Coordinator>,
     notify_rx: &mut mpsc::Receiver<Vec<u8>>,
     payload: &[u8],
-    reply: &mut oneshot::Sender<BleResult>,
+    mut cancelled: oneshot::Receiver<()>,
 ) -> BleResult {
-    use immurok_common::fp_routing::{MANAGEMENT_CANCEL, WRITE};
-    if reply.is_closed() {
+    use immurok_common::fp_routing::{MANAGEMENT_CANCEL, UNLINK_COMMITTED, WRITE};
+    if !matches!(cancelled.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         return Err("Routing request cancelled".into());
     }
+    let mut cancellation_received = false;
     let initial = send_command_with_cancel(
-        helper, state, coordinator, notify_rx, WRITE, payload, BLE_COMMAND_TIMEOUT_SECS, Some(reply),
+        helper, state, coordinator, notify_rx, WRITE, payload, BLE_COMMAND_TIMEOUT_SECS, async {
+            let _ = (&mut cancelled).await;
+            cancellation_received = true;
+        },
     ).await;
     if let Ok(frame) = &initial {
         if let [status] = frame.as_slice() {
@@ -1988,7 +1983,7 @@ async fn send_routing_write(
             loop {
                 tokio::select! {
                     biased;
-                    _ = reply.closed() => break,
+                    _ = &mut cancelled, if !cancellation_received => break,
                     _ = tokio::time::sleep_until(deadline) => break,
                     frame = notify_rx.recv() => match frame.as_deref() {
                         Some([status @ (0 | 0x06 | 0xf6 | 0xfd | 0xfe | 0xff)]) => {
@@ -2005,15 +2000,34 @@ async fn send_routing_write(
     // A terminal reply can race cancellation. Only the tagged acknowledgement
     // closes the command boundary. Legacy firmware requires a link reset.
     helper.reset_required = true;
+    let mut unlink_committed = false;
     if helper.cmd_write(&[MANAGEMENT_CANCEL, 0]).await.is_ok() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(BLE_COMMAND_TIMEOUT_SECS);
         while let Ok(Some(frame)) = tokio::time::timeout_at(deadline, notify_rx.recv()).await {
-            if matches!(frame.as_slice(), [MANAGEMENT_CANCEL, RSP_OK | RSP_BUSY]) {
+            if matches!(frame.as_slice(), [MANAGEMENT_CANCEL, RSP_OK | RSP_BUSY | UNLINK_COMMITTED]) {
+                unlink_committed |= frame[1] == UNLINK_COMMITTED && payload[2] == 4;
                 helper.reset_required = false;
                 break;
             }
+            if frame == [RSP_OK] && payload[2] == 4 {
+                unlink_committed = true;
+            }
             route_notification(&frame, state, coordinator, helper).await;
         }
+    }
+    if payload[2] == 4 {
+        // A link drop can take the cancel write with it after the terminal
+        // response has already reached the helper.
+        while let Ok(frame) = notify_rx.try_recv() {
+            if frame == [RSP_OK] {
+                unlink_committed = true;
+            } else {
+                route_notification(&frame, state, coordinator, helper).await;
+            }
+        }
+    }
+    if unlink_committed {
+        return Ok((RSP_OK, vec![]));
     }
     Err("Routing request cancelled or timed out".into())
 }
@@ -2445,20 +2459,29 @@ async fn handle_ble_command(
                 Err(e) => Err(e),
             });
         }
-        BleCommand::SendFpGated { generation, cmd: c, payload, reply } => {
+        BleCommand::SendFpGated { generation, cmd: c, payload, mut reply } => {
             if !request_in_current_session(generation, current, &reply) {
                 let _ = reply.send(Err("BLE connection changed".into()));
                 return;
             }
-            let result = send_fp_gated_inner(helper, state, coordinator, notify_rx, c, &payload).await;
+            let result = send_fp_gated_inner(helper, state, coordinator, notify_rx, c, &payload, &mut reply).await;
             let _ = reply.send(result);
         }
-        BleCommand::RoutingWrite { generation, payload, mut reply } => {
+        BleCommand::RoutingWrite { generation, payload, cancelled, reply } => {
             let result = if request_in_current_session(generation, current, &reply) &&
                 coordinator.challenge_verified.load(Ordering::Relaxed) {
-                send_routing_write(helper, state, coordinator, notify_rx, &payload, &mut reply).await
+                send_routing_write(helper, state, coordinator, notify_rx, &payload, cancelled).await
             } else {
                 Err("BLE connection changed".into())
+            };
+            let _ = reply.send(result);
+        }
+        BleCommand::LegacyOwnUnlink { generation, payload, reply } => {
+            let result = if request_in_current_session(generation, current, &reply) {
+                send_command_with_cancel(helper, state, coordinator, notify_rx, CMD_SLOT_CLEAR,
+                    &payload, BLE_COMMAND_TIMEOUT_SECS, std::future::pending()).await
+            } else {
+                Err(CommandFailure { message: "BLE connection changed before write".into(), write_confirmed: false })
             };
             let _ = reply.send(result);
         }

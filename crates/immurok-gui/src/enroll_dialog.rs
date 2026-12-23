@@ -21,7 +21,8 @@ use gtk4 as gtk;
 use libadwaita as adw;
 
 use immurok_client::enroll_hint::{step_arrow_anchor, step_finger_offset, step_has_arrow, step_hint};
-use immurok_client::enroll_session::{run_enrollment, Continue, EnrollProgress};
+use immurok_client::enroll_session::{run_enrollment_cancellable, Continue, EnrollProgress};
+use immurok_client::fp_routing::SaveCancellation;
 use immurok_client::fingerprint::{enroll_cancel, SWITCH_SLOT};
 
 use crate::errors::friendly;
@@ -381,11 +382,13 @@ pub async fn run(parent: &impl IsA<gtk::Window>, slot: u8) -> EnrollOutcome {
 
     // ── worker ──
     let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_request = SaveCancellation::default();
     let (tx, rx) = async_channel::unbounded::<EnrollProgress>();
     {
         let flag = cancel_flag.clone();
+        let request = cancel_request.clone();
         std::thread::spawn(move || {
-            run_enrollment(slot, flag.clone(), |ev| {
+            run_enrollment_cancellable(slot, flag.clone(), request, |ev| {
                 let _ = tx.send_blocking(ev);
                 if flag.load(Ordering::Relaxed) {
                     Continue::Stop
@@ -402,6 +405,7 @@ pub async fn run(parent: &impl IsA<gtk::Window>, slot: u8) -> EnrollOutcome {
     let finished = Rc::new(Cell::new(false));
     {
         let flag = cancel_flag.clone();
+        let request = cancel_request.clone();
         let uc = user_cancelled.clone();
         // A `WeakRef`, not a strong clone: the window strong-owns this
         // button via the widget tree, so a strong `window` clone here would
@@ -411,6 +415,7 @@ pub async fn run(parent: &impl IsA<gtk::Window>, slot: u8) -> EnrollOutcome {
         cancel.connect_clicked(move |_| {
             uc.set(true);
             flag.store(true, Ordering::Relaxed);
+            request.cancel();
             std::thread::spawn(enroll_cancel);
             if let Some(w) = w.upgrade() {
                 w.close();
@@ -419,12 +424,14 @@ pub async fn run(parent: &impl IsA<gtk::Window>, slot: u8) -> EnrollOutcome {
     }
     {
         let flag = cancel_flag.clone();
+        let request = cancel_request.clone();
         let uc = user_cancelled.clone();
         let fin = finished.clone();
         window.connect_close_request(move |_| {
             if !fin.get() && !uc.get() {
                 uc.set(true);
                 flag.store(true, Ordering::Relaxed);
+                request.cancel();
                 std::thread::spawn(enroll_cancel);
             }
             glib::Propagation::Proceed

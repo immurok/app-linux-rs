@@ -297,16 +297,14 @@ async fn handle_sign_request(
     // signature returns. The final outcome is the gated call's own result.
     // Own 50s deadline = 30s FP gate + margin.
     let mut gate_events = coord.subscribe_fp_gate();
-    let gate_fut = coord.ble_send_fp_gated(protocol::CMD_KEY_SIGN, sign_payload);
-    tokio::pin!(gate_fut);
+    let mut gate_fut = Box::pin(coord.ble_send_fp_gated(protocol::CMD_KEY_SIGN, sign_payload));
     let deadline = tokio::time::sleep(Duration::from_secs(50));
     tokio::pin!(deadline);
     // Watch the client socket for disconnect: if ssh (and thus git) is killed
     // mid-sign — typically the user pressing Ctrl+C in the terminal — the
     // connection closes. Without this, the FP gate would stay open (device LED
-    // on) for the full 50s deadline. On disconnect we cancel the gate via
-    // gate_cancel (NOT a queued GATE_CANCEL, which would block behind the
-    // parked BLE worker) and return. Mirrors the PAM path in socket.rs.
+    // on) for the full 50s deadline. Drop this request as soon as its
+    // client disconnects so the BLE worker can close just its gate.
     let mut disconnect_buf = [0u8; 1];
     let sign_result = loop {
         tokio::select! {
@@ -316,7 +314,7 @@ async fn handle_sign_request(
                 match rd {
                     Ok(0) | Err(_) => {
                         info!("SSH agent: client disconnected during sign (Ctrl+C?) — cancelling FP gate");
-                        coord.gate_cancel.notify_one();
+                        drop(gate_fut);
                         hint.close(TtyHint::Done).await;
                         return;
                     }
@@ -341,6 +339,7 @@ async fn handle_sign_request(
             }
         }
     };
+    drop(gate_fut);
 
     let (status, key_sign_resp) = match sign_result {
         Ok(Ok(resp)) => resp,

@@ -3,6 +3,8 @@
 pub const READ: u8 = 0x50;
 pub const WRITE: u8 = 0x51;
 pub const MANAGEMENT_CANCEL: u8 = 0x53;
+pub const UNLINK_COMMITTED: u8 = 1;
+pub const DELETE_FINGER: u8 = 5;
 pub const CAPS: u8 = 0xff;
 pub const FINGERS: u8 = 5;
 pub const MAX_NAME_BYTES: usize = 24;
@@ -50,10 +52,11 @@ fn valid_name(bytes: &[u8]) -> bool {
 
 pub fn valid_write(data: &[u8]) -> bool {
     let [_, _, operation, index, value @ ..] = data else { return false };
-    match operation {
+    match *operation {
         0 => *index < FINGERS && matches!(value, [0..=2]),
         1 => *index < FINGERS && valid_name(value),
         2..=4 => (1..=2).contains(index) && value.is_empty(),
+        DELETE_FINGER => *index < FINGERS && value.is_empty(),
         _ => false,
     }
 }
@@ -67,6 +70,9 @@ mod tests {
         assert!(valid_write(&[7, 0, 0, 4, 2]));
         assert!(!valid_write(&[7, 0, 0, 4, 3]));
         assert!(!valid_write(&[7, 0, 0, 5, 1]));
+        assert!(valid_write(&[7, 0, DELETE_FINGER, 4]));
+        assert!(!valid_write(&[7, 0, DELETE_FINGER, 5]));
+        assert!(!valid_write(&[7, 0, DELETE_FINGER, 4, 0]));
         assert!(valid_write(&[7, 0, 1, 4]));
         assert!(!valid_write(&[7, 0, 1, 4, b'\n']));
         assert!(!valid_write(&[7, 0, 1, 4, 0xc2, 0x85]));

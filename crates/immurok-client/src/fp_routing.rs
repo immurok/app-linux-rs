@@ -59,6 +59,7 @@ pub enum Change<'a> {
     Restore(u8),
     Add(u8),
     Unlink(u8),
+    DeleteFingerprint(u8),
 }
 
 pub fn save(revision: u16, change: Change<'_>) -> Result<(), String> {
@@ -82,6 +83,20 @@ impl SaveCancellation {
             let _ = stream.shutdown(Shutdown::Both);
         }
     }
+
+    pub(crate) fn send(&self, text: &str, timeout: Duration) -> Result<String, String> {
+        let mut client = DaemonClient::connect()?;
+        {
+            let mut request = self.0.lock().unwrap();
+            if request.cancelled {
+                return Err("Cancelled".into());
+            }
+            request.stream = Some(client.clone_stream()?);
+        }
+        let reply = client.send_with_timeout(text, timeout);
+        self.0.lock().unwrap().stream = None;
+        reply
+    }
 }
 
 pub fn save_cancellable(
@@ -97,20 +112,11 @@ pub fn save_cancellable(
         Change::Restore(host) => data.extend_from_slice(&[2, host]),
         Change::Add(host) => data.extend_from_slice(&[3, host]),
         Change::Unlink(host) => data.extend_from_slice(&[4, host]),
+        Change::DeleteFingerprint(finger) => data.extend_from_slice(&[immurok_common::fp_routing::DELETE_FINGER, finger]),
     }
     if !valid_write(&data) { return Err("Invalid assignment or name (maximum 24 UTF-8 bytes)".into()); }
-    let mut client = DaemonClient::connect()?;
-    {
-        let mut request = cancellation.0.lock().unwrap();
-        if request.cancelled {
-            return Err("Cancelled".into());
-        }
-        request.stream = Some(client.clone_stream()?);
-    }
-    let reply = client.send_with_timeout(
-        &format!("FP_ROUTE:WRITE:{}", hex::encode(data)), Duration::from_secs(60));
-    cancellation.0.lock().unwrap().stream = None;
-    let reply = reply?;
+    let reply = cancellation.send(
+        &format!("FP_ROUTE:WRITE:{}", hex::encode(data)), Duration::from_secs(60))?;
     match reply.as_str() {
         "OK:SAVED" => Ok(()),
         "ERROR:STALE_REVISION" => Err("Assignments changed on another PC. Review them and try again.".into()),

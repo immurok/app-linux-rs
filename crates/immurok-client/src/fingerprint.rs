@@ -121,7 +121,11 @@ pub fn fp_status() -> Result<EnrollStatus, String> {
 /// (when fingers already exist) and returns once capture has begun; progress
 /// is then polled with [`fp_status`].
 pub fn enroll_start(slot: u8) -> Result<(), String> {
-    let rsp = DaemonClient::connect()?.send_with_timeout(&format!("FP:ENROLL:{slot}"), GATE_TIMEOUT)?;
+    enroll_start_cancellable(slot, &crate::fp_routing::SaveCancellation::default())
+}
+
+pub(crate) fn enroll_start_cancellable(slot: u8, cancel: &crate::fp_routing::SaveCancellation) -> Result<(), String> {
+    let rsp = cancel.send(&format!("FP:ENROLL:{slot}"), GATE_TIMEOUT)?;
     if rsp == "OK:ENROLL_STARTED" {
         Ok(())
     } else {
@@ -137,7 +141,11 @@ pub fn enroll_cancel() {
 }
 
 pub fn fp_delete(slot: u8) -> Result<(), String> {
-    let rsp = DaemonClient::connect()?.send_with_timeout(&format!("FP:DELETE:{slot}"), GATE_TIMEOUT)?;
+    fp_delete_cancellable(slot, &crate::fp_routing::SaveCancellation::default())
+}
+
+pub fn fp_delete_cancellable(slot: u8, cancel: &crate::fp_routing::SaveCancellation) -> Result<(), String> {
+    let rsp = cancel.send(&format!("FP:DELETE:{slot}"), GATE_TIMEOUT)?;
     if rsp.starts_with("OK") {
         Ok(())
     } else {

@@ -17,7 +17,7 @@ use gtk::glib;
 use gtk4 as gtk;
 use libadwaita as adw;
 
-use immurok_client::fingerprint::{fp_delete, fp_list, fp_verify, FpSlots, SWITCH_SLOT};
+use immurok_client::fingerprint::{fp_delete_cancellable, fp_list, fp_verify, FpSlots, SWITCH_SLOT};
 use immurok_client::hosts::slot_status;
 use immurok_client::fp_routing::{self, Change, Snapshot};
 use immurok_client::status::query_status;
@@ -772,6 +772,7 @@ impl FingerprintsPage {
         if self.busy.get() {
             return;
         }
+        let revision = self.routes.borrow().as_ref().map(|map| map.status.revision);
         let this = self.clone();
         glib::spawn_future_local(async move {
             let Some(win) = this.window() else { return };
@@ -784,9 +785,13 @@ impl FingerprintsPage {
                 return;
             }
             this.set_busy(true);
-            let r = gate_dialog::run(&win, &format!("Delete \"{name}\""), "Verify with an enrolled finger", move || {
-                fp_delete(slot)
-            })
+            let cancel = fp_routing::SaveCancellation::default();
+            let request = cancel.clone();
+            let r = gate_dialog::run_with_cancel(&win, &format!("Delete \"{name}\""),
+                "Verify with an enrolled finger", move || match revision {
+                    Some(revision) => fp_routing::save_cancellable(revision, Change::DeleteFingerprint(slot), &request),
+                    None => fp_delete_cancellable(slot, &request),
+                }, move || cancel.cancel())
             .await;
             this.set_busy(false);
             match r {
@@ -795,11 +800,11 @@ impl FingerprintsPage {
                     let mut s = settings_store::load();
                     s.set_fingerprint_name(slot, "");
                     let _ = settings_store::save(&s);
-                    this.load();
                 }
                 Some(Err(e)) => this.toast(&glib::markup_escape_text(&friendly(&e))),
                 None => {}
             }
+            this.load();
         });
     }
 

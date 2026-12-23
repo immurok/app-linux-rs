@@ -8,9 +8,9 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify, RwLock};
 
 /// How long an `imk run --agent` claim stays useful for log classification.
 const AGENT_CLAIM_TTL_SECS: u64 = 3600;
@@ -50,7 +50,13 @@ pub enum BleCommand {
     RoutingWrite {
         generation: usize,
         payload: Vec<u8>,
+        cancelled: tokio::sync::oneshot::Receiver<()>,
         reply: tokio::sync::oneshot::Sender<BleResult>,
+    },
+    LegacyOwnUnlink {
+        generation: usize,
+        payload: Vec<u8>,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<u8>, CommandFailure>>,
     },
     Pair {
         reply: tokio::sync::oneshot::Sender<BleResult>,
@@ -82,6 +88,12 @@ pub enum BleCommand {
 }
 
 pub type BleResult = Result<(u8, Vec<u8>), String>;
+
+#[derive(Debug)]
+pub struct CommandFailure {
+    pub message: String,
+    pub write_confirmed: bool,
+}
 
 /// Pre-auth window granted after a real auth flow (PAM approve / screen
 /// unlock). Bound to a service set so an out-of-band PAM request from an
@@ -222,23 +234,8 @@ pub struct Coordinator {
     // Notify for auth-dialog kill
     pub auth_dialog_cancel: Notify,
 
-    // Mirrors mac cancelGateAndRelease (cdd6b07). FP-gated commands
-    // (ENROLL_START / DELETE_FP / KEY_COMMIT / KEY_SIGN / KEY_OTP_GET)
-    // park the single BLE worker task inside send_fp_gated_inner while
-    // waiting for the user to touch the sensor — any GATE_CANCEL queued
-    // via BleCommand would sit behind that wait forever. Triggering this
-    // Notify lets the gated inner-loop bail out and write GATE_CANCEL
-    // straight to the helper, bypassing the command queue.
-    pub gate_cancel: Notify,
-
-    // True exactly while the single BLE worker is parked in the
-    // `send_fp_gated_inner` wait loop, i.e. while there IS a waiter on
-    // `gate_cancel`. Callers must check it before `notify_one()`: Notify
-    // stores a permit when nobody is waiting, so a cancel fired outside a
-    // gate would silently kill the NEXT gate ("FP-gate cancelled" out of
-    // nowhere). Set/cleared by a drop guard inside send_fp_gated_inner, so
-    // every exit path (break, early return, error) clears it.
-    pub gate_active: AtomicBool,
+    // An explicit cancel can signal only the current BLE transaction.
+    pub(crate) active_gate_cancel: Mutex<Option<(u8, oneshot::Sender<()>)>>,
 
     // Fires when systemd-logind reports PrepareForSleep(false), i.e. the
     // machine just resumed from suspend. The BLE wait-for-device loop
@@ -297,8 +294,7 @@ impl Coordinator {
             ui_cancel_tx: broadcast::channel(4).0,
             agent_claims: RwLock::new(std::collections::HashMap::new()),
             auth_dialog_cancel: Notify::new(),
-            gate_cancel: Notify::new(),
-            gate_active: AtomicBool::new(false),
+            active_gate_cancel: Mutex::new(None),
             resume_notify: Notify::new(),
             is_suspending: AtomicBool::new(false),
             state_dir,
@@ -601,13 +597,24 @@ impl Coordinator {
         rx.await.map_err(|_| "BLE reply dropped".to_string())?
     }
 
-    pub async fn ble_routing_write(&self, generation: usize, payload: Vec<u8>) -> BleResult {
+    pub async fn ble_routing_write(
+        &self, generation: usize, payload: Vec<u8>, cancelled: tokio::sync::oneshot::Receiver<()>,
+    ) -> BleResult {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.ble_cmd_tx
-            .send(BleCommand::RoutingWrite { generation, payload, reply })
+            .send(BleCommand::RoutingWrite { generation, payload, cancelled, reply })
             .await
             .map_err(|_| "BLE channel closed".to_string())?;
         rx.await.map_err(|_| "BLE reply dropped".to_string())?
+    }
+
+    pub async fn ble_legacy_own_unlink(
+        &self, generation: usize, payload: Vec<u8>,
+    ) -> Result<Vec<u8>, CommandFailure> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.ble_cmd_tx.send(BleCommand::LegacyOwnUnlink { generation, payload, reply })
+            .await.map_err(|_| CommandFailure { message: "BLE channel closed".into(), write_confirmed: false })?;
+        rx.await.map_err(|_| CommandFailure { message: "BLE reply dropped".into(), write_confirmed: false })?
     }
 
     /// Write to OTA characteristic and poll-read response (with timeout).
@@ -696,21 +703,12 @@ impl Coordinator {
             .join(immurok_common::protocol::SETTINGS_FILE)
     }
 
-    /// Cancel the fingerprint gate the BLE worker is parked in, if any.
-    /// Returns true when the notification was actually delivered.
-    ///
-    /// The `gate_active` check is the whole point: `Notify::notify_one()`
-    /// with no waiter stores a permit, and that permit would cancel the
-    /// NEXT gate — a "FP-gate cancelled" out of nowhere. Callers that also
-    /// have a queued-BleCommand fallback should use it only when this
-    /// returns false.
-    pub fn cancel_active_gate(&self) -> bool {
-        if self.gate_active.load(Ordering::SeqCst) {
-            self.gate_cancel.notify_one();
-            true
-        } else {
-            false
+    pub fn cancel_active_gate(&self, command: Option<u8>) -> bool {
+        let mut active = self.active_gate_cancel.lock().unwrap();
+        if !active.as_ref().is_some_and(|(cmd, _)| command.is_none_or(|wanted| *cmd == wanted)) {
+            return false;
         }
+        active.take().is_some_and(|(_, cancel)| cancel.send(()).is_ok())
     }
 
     // Kept for symmetry with settings_path / external tooling; unused internally.
@@ -724,6 +722,7 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use immurok_common::protocol;
 
     fn new_coordinator() -> Arc<Coordinator> {
         let (tx, _rx) = mpsc::channel(1);
@@ -761,27 +760,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancel_active_gate_stores_no_permit_when_idle() {
+    async fn cancel_active_gate_is_scoped_to_the_registered_command() {
         let coord = new_coordinator();
-        // No gate running: nothing is signalled, and crucially no permit is
-        // left behind for the next gate to trip over.
-        assert!(!coord.cancel_active_gate());
-        let leaked = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            coord.gate_cancel.notified(),
-        )
-        .await;
-        assert!(leaked.is_err(), "an idle GATE:CANCEL must not arm the next gate");
-
-        // Gate running: the waiting BLE worker is woken.
-        coord.gate_active.store(true, Ordering::SeqCst);
-        assert!(coord.cancel_active_gate());
-        let woken = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            coord.gate_cancel.notified(),
-        )
-        .await;
-        assert!(woken.is_ok(), "an active gate must receive the cancel");
+        assert!(!coord.cancel_active_gate(None));
+        let (cancel, mut operation) = oneshot::channel();
+        *coord.active_gate_cancel.lock().unwrap() = Some((protocol::CMD_DELETE_FP, cancel));
+        assert!(!coord.cancel_active_gate(Some(protocol::CMD_ENROLL_START)));
+        assert_eq!(operation.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert!(coord.cancel_active_gate(Some(protocol::CMD_DELETE_FP)));
+        assert_eq!(operation.await, Ok(()));
+        assert!(!coord.cancel_active_gate(None));
     }
 
     #[tokio::test]
