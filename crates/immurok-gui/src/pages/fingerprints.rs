@@ -225,12 +225,14 @@ impl FingerprintsPage {
                 Some((Ok(slots), hosts, routes)) => {
                     this.connected.set(true);
                     this.have_data.set(true);
-                    this.slots.set(slots);
                     match routes {
-                        Ok(data) => { this.routes.replace(data); }
-                        Err(_) => {
-                            // Keep the last verified concurrent view across transient errors.
+                        Ok(data) => {
+                            this.slots.set(data.as_ref()
+                                .map(|map| FpSlots { bitmap: map.status.enrolled }).unwrap_or(slots));
+                            this.routes.replace(data);
                         }
+                        Err(_) if this.routes.borrow().is_none() => this.slots.set(slots),
+                        Err(_) => {} // Keep the last coherent view across transient errors.
                     }
                     this.hosts_supported.set(hosts);
                     this.populate();
@@ -258,12 +260,29 @@ impl FingerprintsPage {
         let settings = settings_store::load();
         let slots = self.slots.get();
         for slot in slots.auth_slots() {
-            let name = self.routes.borrow().as_ref()
-                .and_then(|map| map.fingers[slot as usize].as_ref())
-                .filter(|route| !route.name.is_empty())
-                .map(|route| route.name.clone())
-                .unwrap_or_else(|| settings.fingerprint_name(slot));
-            let card = self.finger_card(slot, &name);
+            let local_name = settings.fingerprint_name(slot);
+            let default_name = format!("Finger {}", slot + 1);
+            let routes = self.routes.borrow();
+            let route = routes.as_ref().and_then(|map| map.fingers[slot as usize].as_ref());
+            let name = match route {
+                Some(route) if !route.name.is_empty() => route.name.as_str(),
+                Some(_) => default_name.as_str(),
+                None => local_name.as_str(),
+            };
+            let card = self.finger_card(slot, name);
+            if let Some(route) = route.filter(|route| route.name.is_empty() && local_name != default_name) {
+                let import = gtk::Button::with_label("Use saved local name");
+                let weak = Rc::downgrade(self);
+                let revision = route.revision;
+                import.connect_clicked(move |_| {
+                    if let Some(page) = weak.upgrade() {
+                        page.save_route(revision, slot, None, local_name.clone());
+                    }
+                });
+                if let Some(card) = card.downcast_ref::<gtk::Box>() {
+                    card.append(&import);
+                }
+            }
             self.flow.insert(&card, -1);
         }
         if self.routes.borrow().is_none() && slots.switch_enrolled() {
