@@ -1128,7 +1128,7 @@ async fn route_notification(
           state.pending_response.is_some());
 
     // 1. Signed FP match: [0x21][page_id:2B LE][hmac:8B] = 11 bytes
-    if first == NOTIFY_FP_MATCH_SIGNED && len == 11 {
+    if matches!(first, NOTIFY_FP_MATCH_SIGNED | NOTIFY_SCREEN_UNLOCK) && len == 11 {
         handle_fp_match_signed(data, state, coordinator, helper).await;
         return;
     }
@@ -1366,8 +1366,10 @@ async fn handle_fp_match_signed(
     let mut hmac_val = [0u8; 8];
     hmac_val.copy_from_slice(&data[3..11]);
 
-    // Pairing FP-gate: skip HMAC, just ACK
-    if state.pair_fp_gate {
+    let screen_only = data[0] == NOTIFY_SCREEN_UNLOCK;
+
+    // The pairing exception only applies to the stock match notification.
+    if state.pair_fp_gate && !screen_only {
         info!("Pair FP-gate: page_id={} (skip HMAC)", page_id);
         send_ack(helper).await;
         return;
@@ -1380,16 +1382,31 @@ async fn handle_fp_match_signed(
     };
     drop(pairing);
 
-    if !security::verify_fp_match_signed(&key, page_id, &hmac_val) {
+    let valid = if screen_only {
+        page_id < u16::from(immurok_common::fp_routing::FINGERS)
+            && coordinator.challenge_verified.load(Ordering::Relaxed)
+            && security::verify_screen_unlock_signed(&key, page_id, &hmac_val)
+    } else {
+        security::verify_fp_match_signed(&key, page_id, &hmac_val)
+    };
+    if !valid {
         warn!("FP match HMAC failed (page_id={})", page_id);
         return;
     }
 
     info!("Fingerprint match: page_id={}", page_id);
-    send_ack(helper).await;
+    if screen_only {
+        if let Err(e) = helper.cmd_write(&[CMD_FP_MATCH_ACK, 1, 1]).await {
+            warn!("Screen unlock ACK failed: {}", e);
+        }
+    } else {
+        send_ack(helper).await;
+    }
 
     // During FP-gate, the match is just for verification — don't route to coordinator
-    if !state.gate_pending && !state.auth_pending {
+    if screen_only {
+        coordinator.on_screen_unlock_match().await;
+    } else if !state.gate_pending && !state.auth_pending {
         coordinator.on_fp_match(page_id).await;
     }
 }

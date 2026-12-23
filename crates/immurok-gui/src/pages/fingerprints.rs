@@ -8,7 +8,7 @@
 //! independently of the Dashboard, so the page reloads when the device
 //! comes and goes.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -19,6 +19,7 @@ use libadwaita as adw;
 
 use immurok_client::fingerprint::{fp_delete, fp_list, fp_verify, FpSlots, SWITCH_SLOT};
 use immurok_client::hosts::slot_status;
+use immurok_client::fp_routing::{self, Change, Snapshot};
 use immurok_client::status::query_status;
 
 use crate::enroll_dialog::{self, EnrollOutcome};
@@ -38,6 +39,7 @@ pub struct FingerprintsPage {
     refresh_button: gtk::Button,
     toasts: adw::ToastOverlay,
     slots: Cell<FpSlots>,
+    routes: RefCell<Option<Snapshot>>,
     hosts_supported: Cell<bool>,
     connected: Cell<bool>,
     /// A gated / enrollment session is running: every action disabled,
@@ -111,6 +113,7 @@ impl FingerprintsPage {
             refresh_button,
             toasts: toasts.clone(),
             slots: Cell::new(FpSlots::default()),
+            routes: RefCell::new(None),
             hosts_supported: Cell::new(false),
             connected: Cell::new(false),
             busy: Cell::new(false),
@@ -159,11 +162,13 @@ impl FingerprintsPage {
             if window.is_visible() && this.root.is_mapped() && !this.busy.get() && !this.loading.get() {
                 let weak = Rc::downgrade(&this);
                 glib::spawn_future_local(async move {
-                    let r = run_blocking(query_status).await;
+                    let r = run_blocking(|| (query_status(), fp_routing::status())).await;
                     let Some(this) = weak.upgrade() else { return };
                     match r {
-                        Some(Ok(s)) if s.connected != this.connected.get() => this.load(),
-                        Some(Err(_)) if this.connected.get() => this.load(),
+                        Some((Ok(s), _)) if s.connected != this.connected.get() => this.load(),
+                        Some((Err(_), _)) if this.connected.get() => this.load(),
+                        Some((Ok(s), Ok(status))) if s.connected && this.routes.borrow().as_ref()
+                            .map(|data| data.status) != status => this.load(),
                         _ => {}
                     }
                 });
@@ -188,7 +193,7 @@ impl FingerprintsPage {
     fn update_buttons(&self) {
         let slots = self.slots.get();
         let free = self.connected.get() && !self.busy.get() && !self.loading.get();
-        self.add_switch.set_visible(self.hosts_supported.get() && !slots.switch_enrolled());
+        self.add_switch.set_visible(self.routes.borrow().is_none() && self.hosts_supported.get() && !slots.switch_enrolled());
         self.add_switch.set_sensitive(free);
         self.test_button.set_sensitive(free && slots.any());
         self.refresh_button.set_sensitive(!self.busy.get() && !self.loading.get());
@@ -211,23 +216,30 @@ impl FingerprintsPage {
             let r = run_blocking(|| {
                 let slots = fp_list();
                 let hosts = slot_status().map(|h| h.supported).unwrap_or(false);
-                (slots, hosts)
+                (slots, hosts, fp_routing::snapshot())
             })
             .await;
             let Some(this) = weak.upgrade() else { return };
             this.loading.set(false);
             match r {
-                Some((Ok(slots), hosts)) => {
+                Some((Ok(slots), hosts, routes)) => {
                     this.connected.set(true);
                     this.have_data.set(true);
                     this.slots.set(slots);
+                    match routes {
+                        Ok(data) => { this.routes.replace(data); }
+                        Err(_) => {
+                            // Keep the last verified concurrent view across transient errors.
+                        }
+                    }
                     this.hosts_supported.set(hosts);
                     this.populate();
                     this.root.set_visible_child_name("content");
                 }
-                Some((Err(e), _)) => {
+                Some((Err(e), _, _)) => {
                     this.connected.set(false);
                     this.have_data.set(false);
+                    this.routes.replace(None);
                     if !e.contains("NOT_CONNECTED") {
                         this.toast(&format!("Daemon unavailable: {}", glib::markup_escape_text(&e)));
                     }
@@ -246,10 +258,15 @@ impl FingerprintsPage {
         let settings = settings_store::load();
         let slots = self.slots.get();
         for slot in slots.auth_slots() {
-            let card = self.finger_card(slot, &settings.fingerprint_name(slot));
+            let name = self.routes.borrow().as_ref()
+                .and_then(|map| map.fingers[slot as usize].as_ref())
+                .filter(|route| !route.name.is_empty())
+                .map(|route| route.name.clone())
+                .unwrap_or_else(|| settings.fingerprint_name(slot));
+            let card = self.finger_card(slot, &name);
             self.flow.insert(&card, -1);
         }
-        if slots.switch_enrolled() {
+        if self.routes.borrow().is_none() && slots.switch_enrolled() {
             let card = self.finger_card(SWITCH_SLOT, settings_store::GuiSettings::SWITCH_NAME);
             self.flow.insert(&card, -1);
         }
@@ -289,6 +306,36 @@ impl FingerprintsPage {
         name_stack.set_visible_child_name("label");
         inner.append(&name_stack);
 
+        if let Some(snap) = self.routes.borrow().as_ref() {
+            if let Some(route) = snap.fingers.get(slot as usize).and_then(Option::as_ref) {
+                let hosts = [1u8, 2].map(|host| {
+                    let bit = 1 << (host - 1);
+                    if snap.status.paired & bit == 0 {
+                        format!("PC {host} (empty)")
+                    } else if snap.status.dormant & bit != 0 {
+                        format!("PC {host} (restore required)")
+                    } else {
+                        format!("PC {host}")
+                    }
+                });
+                let selector = gtk::DropDown::from_strings(&["Unassigned", &hosts[0], &hosts[1]]);
+                selector.set_selected(u32::from(route.host));
+                selector.update_property(&[gtk::accessible::Property::Label("Unlock destination")]);
+                let current = route.host;
+                let revision = route.revision;
+                let weak = Rc::downgrade(self);
+                selector.connect_selected_notify(move |selector| {
+                    let value = selector.selected();
+                    if value <= 2 && value as u8 != current {
+                        if let Some(page) = weak.upgrade() {
+                            page.save_route(revision, slot, Some(value as u8), String::new());
+                        }
+                    }
+                });
+                inner.append(&selector);
+            }
+        }
+
         if slot == SWITCH_SLOT {
             let hint = gtk::Label::builder()
                 .label("This finger only switches hosts — it never unlocks or authenticates")
@@ -319,9 +366,13 @@ impl FingerprintsPage {
             entry.connect_activate(move |e| {
                 let text = e.text().to_string();
                 if let (Some(p), Some(lb)) = (weak.upgrade(), lb.upgrade()) {
-                    let shown = p.rename(slot, &text);
-                    lb.set_text(&shown);
-                    e.set_text(&shown);
+                    if let Some(revision) = p.routes.borrow().as_ref().map(|snap| snap.status.revision) {
+                        p.save_route(revision, slot, None, text);
+                    } else {
+                        let shown = p.rename(slot, &text);
+                        lb.set_text(&shown);
+                        e.set_text(&shown);
+                    }
                 }
                 if let Some(ns) = ns.upgrade() {
                     ns.set_visible_child_name("label");
@@ -421,6 +472,28 @@ impl FingerprintsPage {
     }
 
     /// Persist a new name; returns the name that is now displayed.
+    fn save_route(self: &Rc<Self>, revision: u16, finger: u8, host: Option<u8>, name: String) {
+        if self.busy.get() || self.loading.get() { return; }
+        self.set_busy(true);
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let result = if let Some(host) = host {
+                if let Some(window) = this.window() {
+                    gate_dialog::run(&window, "Change unlock destination",
+                        "Touch an enrolled finger to confirm the new destination.",
+                        move || fp_routing::save(revision, Change::Route(finger, host))).await
+                } else { None }
+            } else {
+                run_blocking(move || fp_routing::save(revision, Change::Rename(finger, &name))).await
+            };
+            if let Some(Err(error)) = result {
+                this.toast(&format!("Could not save: {}", glib::markup_escape_text(&error)));
+            }
+            this.set_busy(false);
+            this.load();
+        });
+    }
+
     fn rename(&self, slot: u8, text: &str) -> String {
         let mut s = settings_store::load();
         s.set_fingerprint_name(slot, text);

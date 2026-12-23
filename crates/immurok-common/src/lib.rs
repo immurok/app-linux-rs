@@ -10,3 +10,5 @@ pub mod ssh_config;
 pub mod socket_proto;
 pub mod tty_hint;
 pub mod types;
+
+pub mod fp_routing;

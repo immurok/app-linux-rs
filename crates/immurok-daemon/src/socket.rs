@@ -696,6 +696,8 @@ async fn dispatch_request(
         }
         Request::PairProgress => handle_pair_progress(coord).await,
         Request::SlotStatus => handle_slot_status(coord).await,
+        Request::RoutingRead { finger } => handle_routing_read(coord, stream, finger).await,
+        Request::RoutingWrite { hex } => handle_routing_write(coord, stream, &hex).await,
         Request::SlotClear { slot } => handle_slot_clear(coord, slot).await,
         Request::FactoryReset => handle_factory_reset(coord).await,
         Request::SetUnlockSudo(v) => handle_set_setting(coord, "unlock_sudo", v).await,
@@ -1286,6 +1288,73 @@ async fn query_slot_status(coord: &Arc<Coordinator>) -> Result<SlotStatus, Strin
     frame.push(first);
     frame.extend_from_slice(&rest);
     Ok(dual_host::parse_slot_status(&frame))
+}
+
+async fn routing_authorized(coord: &Coordinator, stream: &UnixStream) -> Result<(), Response> {
+    match (crate::session::owner_uid(), peer_uid_of(stream)) {
+        (Some(owner), Some(uid)) if owner == uid => {}
+        _ => return Err(Response::Error("NOT_OWNER".into())),
+    }
+    if !coord.is_connected.load(Ordering::Relaxed)
+        || !coord.challenge_verified.load(Ordering::Relaxed)
+        || coord.pairing.read().await.is_none()
+    {
+        return Err(Response::Error("NOT_VERIFIED".into()));
+    }
+    Ok(())
+}
+
+async fn handle_routing_read(coord: &Coordinator, stream: &UnixStream, finger: u8) -> Response {
+    use immurok_common::fp_routing as routing;
+    if let Err(error) = routing_authorized(coord, stream).await { return error; }
+    if finger != routing::CAPS && finger >= routing::FINGERS {
+        return Response::Error("INVALID_SLOT".into());
+    }
+    match coord.ble_send(routing::READ, vec![finger]).await {
+        Ok((0, body)) => Response::Ok(hex::encode(body)),
+        Ok((0xff, _)) => Response::Ok("UNSUPPORTED".into()),
+        Ok((status, _)) => Response::Error(format!("FP_ROUTE_{status:02X}")),
+        Err(e) => Response::Error(format!("FP_ROUTE_READ:{e}")),
+    }
+}
+
+async fn handle_routing_write(coord: &Arc<Coordinator>, stream: &mut UnixStream, hex: &str) -> Response {
+    use immurok_common::fp_routing as routing;
+    if let Err(error) = routing_authorized(coord, stream).await { return error; }
+    let Ok(data) = hex::decode(hex) else { return Response::Error("INVALID_FORMAT".into()); };
+    if !routing::valid_write(&data) { return Response::Error("INVALID_FORMAT".into()); }
+    let gated = data[2] != 1;
+    let own_clear = if data[2] == 4 {
+        match query_slot_status(coord).await {
+            Ok(SlotStatus::Supported { active, .. }) => active == data[3],
+            _ => return Response::Error("SLOT_STATUS_FAILED".into()),
+        }
+    } else { false };
+    let mut probe = [0u8; 1];
+    let result = if gated {
+        tokio::select! {
+            r = coord.ble_send_fp_gated(routing::WRITE, data) => r,
+            _ = stream.read(&mut probe) => {
+                coord.cancel_active_gate();
+                return Response::Error("CANCELLED".into());
+            }
+        }
+    } else {
+        coord.ble_send(routing::WRITE, data).await
+    };
+    match result {
+        Ok((0, _)) => {
+            if own_clear {
+                clear_local_pairing(coord).await;
+                forget_session_bond(coord).await;
+            }
+            Response::Ok("SAVED".into())
+        }
+        Ok((0xf6, _)) => Response::Error("STALE_REVISION".into()),
+        Ok((status, _)) => Response::Error(format!("FP_ROUTE_{status:02X}")),
+        Err(e) if e.ends_with("0xf6") => Response::Error("STALE_REVISION".into()),
+        Err(e) => Response::Error(format!("FP_ROUTE_WRITE:{e}")),
+    }
 }
 
 async fn handle_slot_status(coord: &Arc<Coordinator>) -> Response {

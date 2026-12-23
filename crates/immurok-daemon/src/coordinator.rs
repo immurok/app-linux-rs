@@ -373,6 +373,16 @@ impl Coordinator {
         info!("FP match → no auth context, ignoring (no pre-auth armed)");
     }
 
+    /// Unlock the owner's existing session without resolving a PAM request
+    /// or creating a pre-authorization window.
+    pub async fn on_screen_unlock_match(&self) {
+        let enabled = self.settings.read().await.unlock_screen;
+        if enabled && (self.screen_locked.load(Ordering::Relaxed) || self.locked_hint_unreliable().await) {
+            info!("Screen-only fingerprint match");
+            self.unlock_screen().await;
+        }
+    }
+
     /// Arm a pre-auth window for `services` (case-insensitive match against
     /// the PAM service name in handle_auth). Replaces any prior window.
     pub async fn set_pre_auth(&self, duration: Duration, services: &[&str]) {
@@ -694,6 +704,17 @@ mod tests {
     fn new_coordinator() -> Arc<Coordinator> {
         let (tx, _rx) = mpsc::channel(1);
         Coordinator::new(tx, std::path::PathBuf::from("/tmp/immurok-test"))
+    }
+
+    #[tokio::test]
+    async fn screen_only_match_keeps_pending_pam_and_never_sets_pre_auth() {
+        let coord = new_coordinator();
+        coord.settings.write().await.unlock_screen = false;
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        assert!(coord.try_set_pending_pam(tx).await);
+        coord.on_screen_unlock_match().await;
+        assert_eq!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+        assert!(coord.pre_auth.read().await.is_none());
     }
 
     #[tokio::test]
