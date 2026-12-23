@@ -337,10 +337,14 @@ impl HostsGroup {
             card.restore.set_visible(false);
             if let Some(routing) = self.routing.get() {
                 if paired && slots.mine.is_some() {
-                    card.pending.set(Some(if bound { Action::ManagedUnlink(n) } else { Action::AddPc(n) }));
+                    let last = bound && !slots.both_bound();
+                    card.pending.set(if last { None } else {
+                        Some(if bound { Action::ManagedUnlink(n) } else { Action::AddPc(n) })
+                    });
                     card.action.set_label(if bound { "Unlink" } else { "Add PC" });
-                    card.action.set_visible(true);
-                    card.other_hint.set_visible(false);
+                    card.action.set_visible(!last);
+                    card.other_hint.set_text("Link another PC before unlinking this one.");
+                    card.other_hint.set_visible(last);
                     card.restore.set_visible(bound && routing.dormant & (1 << (n - 1)) != 0);
                     continue;
                 }

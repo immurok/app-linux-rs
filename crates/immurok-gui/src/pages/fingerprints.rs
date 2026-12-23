@@ -429,12 +429,14 @@ impl FingerprintsPage {
         // Hover-revealed delete button in the top-right corner.
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&card));
+        let last = self.routes.borrow().is_some() && (self.slots.get().bitmap & 0x1f).count_ones() == 1;
         let trash = gtk::Button::builder()
+            .sensitive(!last)
             .icon_name("user-trash-symbolic")
             .halign(gtk::Align::End)
             .valign(gtk::Align::Start)
             .visible(false)
-            .tooltip_text("Delete (requires a touch on the device)")
+            .tooltip_text(if last { "Enroll another fingerprint first" } else { "Delete (requires a touch on the device)" })
             .build();
         trash.add_css_class("destructive-action");
         trash.add_css_class("circular");
