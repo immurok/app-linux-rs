@@ -208,9 +208,7 @@ pub fn run_enrollment_cancellable(
         return;
     }
     let mut clock = RealClock;
-    // Harmless duplicate when the UI already sent its own cancel; kept so
-    // callers that only flip the flag (CLI/TUI-style) still release the
-    // device.
+    // Only a client whose start succeeded may stop an active capture.
     if drive(slot, fp_status, fp_list, &mut stop, &mut tick, &mut clock) == Outcome::Cancelled {
         enroll_cancel();
     }

@@ -1398,9 +1398,7 @@ async fn clear_own_slot(coord: &Arc<Coordinator>, target: Option<u8>, generation
             }
         },
         Err(e) => {
-            if e.write_confirmed && (!coord.is_connected.load(Ordering::Relaxed) ||
-                generation != coord.ble_generation.load(Ordering::Acquire) ||
-                e.message.contains("Not connected")) {
+            if e.write_confirmed && e.link_disconnected {
                 clear_local_pairing(coord).await;
                 Response::Ok("CLEARED_UNCONFIRMED".into())
             } else {

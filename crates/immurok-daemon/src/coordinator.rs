@@ -93,6 +93,17 @@ pub type BleResult = Result<(u8, Vec<u8>), String>;
 pub struct CommandFailure {
     pub message: String,
     pub write_confirmed: bool,
+    pub link_disconnected: bool,
+}
+
+impl CommandFailure {
+    pub(crate) fn before_write(message: String) -> Self {
+        Self { message, write_confirmed: false, link_disconnected: false }
+    }
+
+    pub(crate) fn after_write(message: String, link_disconnected: bool) -> Self {
+        Self { message, write_confirmed: true, link_disconnected }
+    }
 }
 
 /// Pre-auth window granted after a real auth flow (PAM approve / screen
@@ -613,8 +624,8 @@ impl Coordinator {
     ) -> Result<Vec<u8>, CommandFailure> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.ble_cmd_tx.send(BleCommand::LegacyOwnUnlink { generation, payload, reply })
-            .await.map_err(|_| CommandFailure { message: "BLE channel closed".into(), write_confirmed: false })?;
-        rx.await.map_err(|_| CommandFailure { message: "BLE reply dropped".into(), write_confirmed: false })?
+            .await.map_err(|_| CommandFailure::before_write("BLE channel closed".into()))?;
+        rx.await.map_err(|_| CommandFailure::before_write("BLE reply dropped".into()))?
     }
 
     /// Write to OTA characteristic and poll-read response (with timeout).

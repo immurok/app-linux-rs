@@ -23,7 +23,7 @@ use libadwaita as adw;
 use immurok_client::enroll_hint::{step_arrow_anchor, step_finger_offset, step_has_arrow, step_hint};
 use immurok_client::enroll_session::{run_enrollment_cancellable, Continue, EnrollProgress};
 use immurok_client::fp_routing::SaveCancellation;
-use immurok_client::fingerprint::{enroll_cancel, SWITCH_SLOT};
+use immurok_client::fingerprint::SWITCH_SLOT;
 
 use crate::errors::friendly;
 use crate::gate_dialog::{CountdownRing, ParentCloseGuard};
@@ -399,8 +399,8 @@ pub async fn run(parent: &impl IsA<gtk::Window>, slot: u8) -> EnrollOutcome {
         });
     }
 
-    // Cancel = flag for the poll loop + FP:ENROLL_CANCEL right away, which
-    // also unblocks a gate wait inside `enroll_start`.
+    // Close this request during approval. The worker stops capture once
+    // its own start has succeeded.
     let user_cancelled = Rc::new(Cell::new(false));
     let finished = Rc::new(Cell::new(false));
     {
@@ -416,7 +416,6 @@ pub async fn run(parent: &impl IsA<gtk::Window>, slot: u8) -> EnrollOutcome {
             uc.set(true);
             flag.store(true, Ordering::Relaxed);
             request.cancel();
-            std::thread::spawn(enroll_cancel);
             if let Some(w) = w.upgrade() {
                 w.close();
             }
@@ -432,7 +431,6 @@ pub async fn run(parent: &impl IsA<gtk::Window>, slot: u8) -> EnrollOutcome {
                 uc.set(true);
                 flag.store(true, Ordering::Relaxed);
                 request.cancel();
-                std::thread::spawn(enroll_cancel);
             }
             glib::Propagation::Proceed
         });

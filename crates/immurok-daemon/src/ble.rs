@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
@@ -273,6 +273,7 @@ struct HelperIO {
     /// forever, every write failing, no reconnect ever attempted.
     link_lost: Option<String>,
     reset_required: bool,
+    disconnected: Arc<AtomicBool>,
 }
 
 /// BlueZ error texts that mean the device is no longer reachable on this
@@ -828,6 +829,7 @@ async fn connect_and_serve(
     // 跳过；紧接着的挑战同样失败，却走进 Err 分支「assuming verified」。
     // 结果就是：一个字节都没成功交换过的会话，对外报告已验证。
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let disconnected = Arc::new(AtomicBool::new(false));
 
     // Spawn reader task that reads ALL lines from helper stdout and routes them
     {
@@ -835,6 +837,7 @@ async fn connect_and_serve(
         let response_tx = response_tx;
         let disconnect_tx = disconnect_tx;
         let mut ready_tx = Some(ready_tx);
+        let disconnected = Arc::clone(&disconnected);
 
         tokio::spawn(async move {
             use tokio::io::{AsyncBufReadExt, BufReader};
@@ -866,6 +869,7 @@ async fn connect_and_serve(
                 } else if trimmed == "DISCONNECT" {
                     // Device disconnected
                     info!("BLE helper: device disconnected");
+                    disconnected.store(true, Ordering::Release);
                     let _ = disconnect_tx.send(()).await;
                     break;
                 } else {
@@ -883,6 +887,7 @@ async fn connect_and_serve(
         response_rx,
         link_lost: None,
         reset_required: false,
+        disconnected,
     };
 
     // 等 helper 就绪再往下走。等不到就结束会话，让外层重连 —— 总比对着一个
@@ -1816,7 +1821,7 @@ async fn send_command_with_cancel(
 
     if let Err(error) = helper.cmd_write(&packet).await {
         state.pending_response.take();
-        return Err(CommandFailure { message: error, write_confirmed: false });
+        return Err(CommandFailure::before_write(error));
     }
 
     // Inner loop: process notifications while waiting for our response
@@ -1826,21 +1831,33 @@ async fn send_command_with_cancel(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     loop {
         tokio::select! {
+            biased;
+            result = &mut rx => {
+                return result.map_err(|_| CommandFailure::after_write(
+                    format!("response dropped: 0x{cmd:02x}"), helper.disconnected.load(Ordering::Acquire),
+                ));
+            }
             _ = &mut cancelled => {
                 state.pending_response.take();
-                return Err(CommandFailure { message: format!("cancelled: 0x{cmd:02x}"), write_confirmed: true });
+                return Err(CommandFailure::after_write(format!("cancelled: 0x{cmd:02x}"), false));
             }
-            result = &mut rx => {
-                return result.map_err(|_| CommandFailure {
-                    message: format!("response dropped: 0x{cmd:02x}"), write_confirmed: true,
-                });
-            }
-            Some(data) = notify_rx.recv() => {
-                route_notification(&data, state, coordinator, helper).await;
+            notification = notify_rx.recv() => {
+                match notification {
+                    Some(data) => route_notification(&data, state, coordinator, helper).await,
+                    None => {
+                        state.pending_response.take();
+                        return Err(CommandFailure::after_write(
+                            format!("notification stream closed: 0x{cmd:02x}"),
+                            helper.disconnected.load(Ordering::Acquire),
+                        ));
+                    }
+                }
             }
             _ = tokio::time::sleep_until(deadline) => {
                 state.pending_response.take();
-                return Err(CommandFailure { message: format!("timeout: 0x{cmd:02x}"), write_confirmed: true });
+                return Err(CommandFailure::after_write(
+                    format!("timeout: 0x{cmd:02x}"), helper.disconnected.load(Ordering::Acquire),
+                ));
             }
         }
     }
@@ -1963,7 +1980,8 @@ async fn send_routing_write(
     payload: &[u8],
     mut cancelled: oneshot::Receiver<()>,
 ) -> BleResult {
-    use immurok_common::fp_routing::{MANAGEMENT_CANCEL, UNLINK_COMMITTED, WRITE};
+    use immurok_common::fp_routing::{DELETE_COMMITTED, DELETE_FAILED, DELETE_FINGER, MANAGEMENT_CANCEL, UNLINK_COMMITTED, WRITE};
+    let delete = payload[2] == DELETE_FINGER;
     if !matches!(cancelled.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         return Err("Routing request cancelled".into());
     }
@@ -1976,7 +1994,7 @@ async fn send_routing_write(
     ).await;
     if let Ok(frame) = &initial {
         if let [status] = frame.as_slice() {
-            if *status != RSP_WAIT_FP {
+            if *status != RSP_WAIT_FP && !(delete && *status == RSP_OK) {
                 return Ok((*status, vec![]));
             }
             let deadline = tokio::time::Instant::now() + Duration::from_secs(BLE_FP_GATE_TIMEOUT_SECS);
@@ -1986,7 +2004,9 @@ async fn send_routing_write(
                     _ = &mut cancelled, if !cancellation_received => break,
                     _ = tokio::time::sleep_until(deadline) => break,
                     frame = notify_rx.recv() => match frame.as_deref() {
-                        Some([status @ (0 | 0x06 | 0xf6 | 0xfd | 0xfe | 0xff)]) => {
+                        Some([WRITE, status]) if delete => return Ok((*status, vec![])),
+                        Some([status @ (0 | 0x06 | 0xf6 | 0xfd | 0xfe | 0xff)])
+                            if !delete || *status != RSP_OK => {
                             return Ok((*status, vec![]));
                         }
                         Some(frame) => route_notification(frame, state, coordinator, helper).await,
@@ -2001,6 +2021,7 @@ async fn send_routing_write(
     // closes the command boundary. Legacy firmware requires a link reset.
     helper.reset_required = true;
     let mut unlink_committed = false;
+    let mut deleted_status = None;
     if helper.cmd_write(&[MANAGEMENT_CANCEL, 0]).await.is_ok() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(BLE_COMMAND_TIMEOUT_SECS);
         while let Ok(Some(frame)) = tokio::time::timeout_at(deadline, notify_rx.recv()).await {
@@ -2009,11 +2030,24 @@ async fn send_routing_write(
                 helper.reset_required = false;
                 break;
             }
+            if let [MANAGEMENT_CANCEL, status @ (DELETE_COMMITTED | DELETE_FAILED)] = frame.as_slice() {
+                if delete {
+                    deleted_status = Some(if *status == DELETE_COMMITTED { RSP_OK } else { RSP_ERROR });
+                    helper.reset_required = false;
+                    break;
+                }
+            }
+            if let [WRITE, status] = frame.as_slice() {
+                if delete { deleted_status = Some(*status); }
+            }
             if frame == [RSP_OK] && payload[2] == 4 {
                 unlink_committed = true;
             }
             route_notification(&frame, state, coordinator, helper).await;
         }
+    }
+    if let Some(status) = deleted_status {
+        return Ok((status, vec![]));
     }
     if payload[2] == 4 {
         // A link drop can take the cancel write with it after the terminal
@@ -2481,7 +2515,7 @@ async fn handle_ble_command(
                 send_command_with_cancel(helper, state, coordinator, notify_rx, CMD_SLOT_CLEAR,
                     &payload, BLE_COMMAND_TIMEOUT_SECS, std::future::pending()).await
             } else {
-                Err(CommandFailure { message: "BLE connection changed before write".into(), write_confirmed: false })
+                Err(CommandFailure::before_write("BLE connection changed before write".into()))
             };
             let _ = reply.send(result);
         }
