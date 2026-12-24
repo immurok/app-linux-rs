@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::fingerprint::{enroll_cancel, enroll_start, fp_list, fp_status, EnrollStatus, FpSlots};
+use crate::fingerprint::{enroll_cancel, enroll_start_cancellable, fp_list, fp_status, EnrollStatus, FpSlots};
 
 pub const POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// While `FP:STATUS` keeps saying IDLE, re-read the bitmap this often in
@@ -188,20 +188,27 @@ pub fn drive(
 pub fn run_enrollment(
     slot: u8,
     cancelled: Arc<AtomicBool>,
+    tick: impl FnMut(EnrollProgress) -> Continue,
+) {
+    run_enrollment_cancellable(slot, cancelled, crate::fp_routing::SaveCancellation::default(), tick);
+}
+
+pub fn run_enrollment_cancellable(
+    slot: u8,
+    cancelled: Arc<AtomicBool>,
+    request: crate::fp_routing::SaveCancellation,
     mut tick: impl FnMut(EnrollProgress) -> Continue,
 ) {
     let mut stop = || cancelled.load(Ordering::Relaxed);
     if stop() || tick(EnrollProgress::GateWaiting) == Continue::Stop {
         return;
     }
-    if let Err(e) = enroll_start(slot) {
+    if let Err(e) = enroll_start_cancellable(slot, &request) {
         tick(EnrollProgress::Failed(e));
         return;
     }
     let mut clock = RealClock;
-    // Harmless duplicate when the UI already sent its own cancel; kept so
-    // callers that only flip the flag (CLI/TUI-style) still release the
-    // device.
+    // Only a client whose start succeeded may stop an active capture.
     if drive(slot, fp_status, fp_list, &mut stop, &mut tick, &mut clock) == Outcome::Cancelled {
         enroll_cancel();
     }

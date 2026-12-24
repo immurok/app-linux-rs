@@ -94,6 +94,8 @@ pub const NOTIFY_FP_MATCH_SIGNED: u8 = 0x21;
 pub const NOTIFY_LOCK_REQUEST: u8 = 0x23;
 /// One touch outcome in diagnostic mode, 8 bytes. See `fp_diag`.
 pub const NOTIFY_FP_DIAG: u8 = 0x24;
+/// Signed fingerprint match limited to unlocking an existing screen session.
+pub const NOTIFY_SCREEN_UNLOCK: u8 = 0x25;
 pub const NOTIFY_ENROLL_PROGRESS: u8 = 0x11;
 // Firmware 1.2.31+ emits this every ~3s during enroll step 1 polling to
 // keep the BLE link active (commit 25a2f19). 4-byte payload

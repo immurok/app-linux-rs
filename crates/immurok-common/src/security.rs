@@ -114,8 +114,16 @@ pub fn hmac_truncated(key: &[u8], data: &[u8]) -> [u8; 8] {
 /// message = 0x21 || page_id (2 bytes LE)   [3 bytes total]
 /// hmac    = HMAC-SHA256(shared_key, message)[0:8]
 pub fn verify_fp_match_signed(key: &[u8; 32], page_id: u16, received_hmac: &[u8; 8]) -> bool {
+    verify_match_tag(key, 0x21, page_id, received_hmac)
+}
+
+pub fn verify_screen_unlock_signed(key: &[u8; 32], page_id: u16, received_hmac: &[u8; 8]) -> bool {
+    verify_match_tag(key, crate::protocol::NOTIFY_SCREEN_UNLOCK, page_id, received_hmac)
+}
+
+fn verify_match_tag(key: &[u8; 32], opcode: u8, page_id: u16, received_hmac: &[u8; 8]) -> bool {
     let mut msg = [0u8; 3];
-    msg[0] = 0x21;
+    msg[0] = opcode;
     msg[1..3].copy_from_slice(&page_id.to_le_bytes());
     let expected = hmac_truncated(key, &msg);
     expected.ct_eq(received_hmac).into()
@@ -127,6 +135,19 @@ pub fn compute_fp_match_hmac(key: &[u8; 32], page_id: u16) -> [u8; 8] {
     msg[0] = 0x21;
     msg[1..3].copy_from_slice(&page_id.to_le_bytes());
     hmac_truncated(key, &msg)
+}
+
+#[cfg(test)]
+#[test]
+fn screen_unlock_tag_is_separate_from_approval_tag() {
+    let key = [0x42; 32];
+    let tag = hmac_truncated(&key, &[crate::protocol::NOTIFY_SCREEN_UNLOCK, 1, 0]);
+    assert!(verify_screen_unlock_signed(&key, 1, &tag));
+    assert!(!verify_fp_match_signed(&key, 1, &tag));
+    assert!(!verify_screen_unlock_signed(&[0x43; 32], 1, &tag));
+    assert!(!verify_screen_unlock_signed(&key, 0, &tag));
+    let approval = compute_fp_match_hmac(&key, 1);
+    assert!(!verify_screen_unlock_signed(&key, 1, &approval));
 }
 
 // ── Challenge-Response ────────────────────────────────────────

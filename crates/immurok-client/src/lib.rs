@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod enroll_hint;
 pub mod enroll_session;
 pub mod fingerprint;
+pub mod fp_routing;
 pub mod fp_diag;
 pub mod fwupdate;
 pub mod hosts;

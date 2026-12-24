@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
 use immurok_common::dual_host::{self, ClearPath, SlotClearAck, SlotStatus};
@@ -716,6 +717,8 @@ async fn dispatch_request(
         }
         Request::PairProgress => handle_pair_progress(coord).await,
         Request::SlotStatus => handle_slot_status(coord).await,
+        Request::RoutingRead { finger } => handle_routing_read(coord, stream, finger).await,
+        Request::RoutingWrite { hex } => handle_routing_write(coord, stream, &hex).await,
         Request::SlotClear { slot } => handle_slot_clear(coord, slot).await,
         Request::FactoryReset => handle_factory_reset(coord).await,
         Request::SetUnlockSudo(v) => handle_set_setting(coord, "unlock_sudo", v).await,
@@ -1027,29 +1030,13 @@ async fn handle_fp_enroll(coord: &Arc<Coordinator>, slot: u8, stream: &mut UnixS
     // Clear previous enroll event before starting
     *coord.last_enroll_event.write().await = None;
 
-    // Mirrors mac sheet.onDisappear (215b3d1): if the CLI hangs up before
-    // ENROLL_START's FP gate finishes (Ctrl+C, terminal close), fire
-    // gate_cancel so the BLE worker can bail out and write GATE_CANCEL —
-    // otherwise the firmware sits on s_pending_cmd=ENROLL_START until the
-    // 25s timeout and any stray FP match in that window triggers an
-    // unintended enrollment.
+    // Dropping the request closes its reply channel and cancels only that gate.
     let gated_fut = coord.ble_send_fp_gated(protocol::CMD_ENROLL_START, vec![slot]);
     let mut disconnect_buf = [0u8; 1];
     let result = tokio::select! {
+        biased;
+        _ = stream.read(&mut disconnect_buf) => Err("cancelled".to_string()),
         r = gated_fut => r,
-        r = stream.read(&mut disconnect_buf) => {
-            match r {
-                Ok(0) | Err(_) => {
-                    info!("ENROLL cancelled: CLI socket closed");
-                    coord.gate_cancel.notify_one();
-                }
-                Ok(_) => {
-                    info!("ENROLL cancelled: unexpected data on CLI socket");
-                    coord.gate_cancel.notify_one();
-                }
-            }
-            Err("cancelled".to_string())
-        }
     };
 
     match result {
@@ -1062,21 +1049,7 @@ async fn handle_fp_enroll(coord: &Arc<Coordinator>, slot: u8, stream: &mut UnixS
     }
 }
 
-/// Cancel an enrolment-in-progress. Two paths matter:
-///  - ENROLL_START still waiting on the FP gate: BLE worker is parked
-///    inside send_fp_gated_inner, so a queued BleCommand never reaches the
-///    wire (the queue is blocked behind us, same root cause as mac
-///    cdd6b07). Triggering `gate_cancel` lets the gated loop bail out and
-///    write GATE_CANCEL via the helper directly.
-///  - ENROLL_START already returned, firmware is in 12-step capture: BLE
-///    worker is back in its main loop, ENROLL_CANCEL goes through the
-///    queue normally.
-///
-/// Fire both — but the notify ONLY while a gate is actually running:
-/// `Notify::notify_one()` with no waiter stores a permit, so a cancel sent
-/// after the gate is long past (the guide page's Cancel, which is the
-/// common case) would instantly kill the *next* gate. ENROLL_CANCEL is
-/// idempotent on the firmware side, so it goes out either way.
+/// Cancel the active enrollment gate or stop capture after the gate has passed.
 async fn handle_fp_enroll_cancel(coord: &Arc<Coordinator>) -> Response {
     if !coord.is_connected.load(Ordering::Relaxed) {
         return Response::Error("NOT_CONNECTED".into());
@@ -1084,7 +1057,9 @@ async fn handle_fp_enroll_cancel(coord: &Arc<Coordinator>) -> Response {
 
     *coord.last_enroll_event.write().await = None;
 
-    coord.cancel_active_gate();
+    if coord.cancel_active_gate(Some(protocol::CMD_ENROLL_START)) {
+        return Response::Ok("ENROLL_CANCELLED".into());
+    }
 
     match coord
         .ble_send(protocol::CMD_ENROLL_CANCEL, vec![])
@@ -1100,28 +1075,13 @@ async fn handle_fp_delete(coord: &Arc<Coordinator>, slot: u8, stream: &mut UnixS
         return Response::Error("NOT_CONNECTED".into());
     }
 
-    // Same socket-close cancel pattern as handle_fp_enroll. DELETE_FP is
-    // FP-gated, and the gate occupies the BLE worker until the user
-    // touches the sensor — without this, a CLI Ctrl+C leaves
-    // s_pending_cmd=DELETE_FP armed and any subsequent FP match in the
-    // 25s window deletes the slot.
+    // Concurrent firmware requires a revisioned delete through FP_ROUTE.
     let gated_fut = coord.ble_send_fp_gated(protocol::CMD_DELETE_FP, vec![slot]);
     let mut disconnect_buf = [0u8; 1];
     let result = tokio::select! {
+        biased;
+        _ = stream.read(&mut disconnect_buf) => Err("cancelled".to_string()),
         r = gated_fut => r,
-        r = stream.read(&mut disconnect_buf) => {
-            match r {
-                Ok(0) | Err(_) => {
-                    info!("DELETE cancelled: CLI socket closed");
-                    coord.gate_cancel.notify_one();
-                }
-                Ok(_) => {
-                    info!("DELETE cancelled: unexpected data on CLI socket");
-                    coord.gate_cancel.notify_one();
-                }
-            }
-            Err("cancelled".to_string())
-        }
     };
 
     match result {
@@ -1198,7 +1158,7 @@ async fn handle_gate_cancel(coord: &Arc<Coordinator>) -> Response {
         return Response::Error("NOT_CONNECTED".into());
     }
 
-    if coord.cancel_active_gate() {
+    if coord.cancel_active_gate(None) {
         return Response::Ok("GATE_CANCELLED".into());
     }
 
@@ -1313,6 +1273,78 @@ async fn query_slot_status(coord: &Arc<Coordinator>) -> Result<SlotStatus, Strin
     Ok(dual_host::parse_slot_status(&frame))
 }
 
+async fn routing_authorized(coord: &Coordinator, stream: &UnixStream) -> Result<(), Response> {
+    match (crate::session::owner_uid(), peer_uid_of(stream)) {
+        (Some(owner), Some(uid)) if owner == uid => {}
+        _ => return Err(Response::Error("NOT_OWNER".into())),
+    }
+    if !coord.is_connected.load(Ordering::Relaxed)
+        || !coord.challenge_verified.load(Ordering::Relaxed)
+        || coord.pairing.read().await.is_none()
+    {
+        return Err(Response::Error("NOT_VERIFIED".into()));
+    }
+    Ok(())
+}
+
+async fn handle_routing_read(coord: &Coordinator, stream: &UnixStream, finger: u8) -> Response {
+    use immurok_common::fp_routing as routing;
+    if let Err(error) = routing_authorized(coord, stream).await { return error; }
+    if finger != routing::CAPS && finger >= routing::FINGERS {
+        return Response::Error("INVALID_SLOT".into());
+    }
+    match coord.ble_send(routing::READ, vec![finger]).await {
+        Ok((0, body)) => Response::Ok(hex::encode(body)),
+        Ok((0xff, _)) => Response::Ok("UNSUPPORTED".into()),
+        Ok((status, _)) => Response::Error(format!("FP_ROUTE_{status:02X}")),
+        Err(e) => Response::Error(format!("FP_ROUTE_READ:{e}")),
+    }
+}
+
+async fn handle_routing_write(coord: &Arc<Coordinator>, stream: &mut UnixStream, hex: &str) -> Response {
+    use immurok_common::fp_routing as routing;
+    let generation = coord.ble_generation.load(Ordering::Acquire);
+    if let Err(error) = routing_authorized(coord, stream).await { return error; }
+    let Ok(data) = hex::decode(hex) else { return Response::Error("INVALID_FORMAT".into()); };
+    if !routing::valid_write(&data) { return Response::Error("INVALID_FORMAT".into()); }
+    let own_clear = if data[2] == 4 {
+        match query_slot_status(coord).await {
+            Ok(SlotStatus::Supported { active, .. }) => active == data[3],
+            _ => return Response::Error("SLOT_STATUS_FAILED".into()),
+        }
+    } else { false };
+    let mut probe = [0u8; 1];
+    let delete = data[2] == routing::DELETE_FINGER;
+    let (cancel, cancelled) = oneshot::channel();
+    let operation = coord.ble_routing_write(generation, data, cancelled);
+    tokio::pin!(operation);
+    let result = tokio::select! {
+        biased;
+        _ = stream.read(&mut probe) => {
+            let _ = cancel.send(());
+            // The worker may already have a durable unlink result to report.
+            operation.await
+        },
+        result = &mut operation => result,
+    };
+    match result {
+        Ok((0, _)) => {
+            if own_clear {
+                clear_local_pairing(coord).await;
+                forget_session_bond(coord).await;
+            }
+            if delete {
+                coord.fp_bitmap_stale.store(true, Ordering::Relaxed);
+            }
+            Response::Ok("SAVED".into())
+        }
+        Ok((0xf6, _)) => Response::Error("STALE_REVISION".into()),
+        Ok((status, _)) => Response::Error(format!("FP_ROUTE_{status:02X}")),
+        Err(e) if e.ends_with("0xf6") => Response::Error("STALE_REVISION".into()),
+        Err(e) => Response::Error(format!("FP_ROUTE_WRITE:{e}")),
+    }
+}
+
 async fn handle_slot_status(coord: &Arc<Coordinator>) -> Response {
     if !coord.is_connected.load(Ordering::Relaxed) {
         return Response::Error("NOT_CONNECTED".into());
@@ -1345,12 +1377,9 @@ async fn handle_slot_status(coord: &Arc<Coordinator>) -> Response {
 /// Clear this host's own slot.
 ///
 /// The device answers `[0x3C][status]` and then reboots ~50 ms later on
-/// success, so the answer frequently dies with the link — and by then the
-/// slot on the device is already gone. Local pairing data is therefore
-/// dropped on confirmed clear, on a lost/garbled answer, and on a link
-/// error: re-pairing once too often costs far less than the split state
-/// where this host still believes it is paired while the device slot is
-/// empty (the user then sees "unpair does nothing").
+/// success. A lost reply counts as an unconfirmed clear only when the
+/// legacy link actually went down. Keep the key on malformed replies and
+/// timeouts on a live link.
 ///
 /// The one case that must NOT drop local pairing is an explicit refusal
 /// (`[0x3C][non-zero other than 0xF2]`): the device did not reboot, the slot
@@ -1366,10 +1395,11 @@ async fn handle_slot_status(coord: &Arc<Coordinator>) -> Response {
 /// state, and `pair` bails out whenever local state exists. Nothing on the
 /// device changes in this case, so dropping the now-unusable local record is
 /// both safe and the only way out.
-async fn clear_own_slot(coord: &Arc<Coordinator>, target: Option<u8>) -> Response {
+async fn clear_own_slot(coord: &Arc<Coordinator>, target: Option<u8>, generation: usize) -> Response {
     let payload = target.map(|s| vec![s]).unwrap_or_default();
-    match coord.ble_send(protocol::CMD_SLOT_CLEAR, payload).await {
-        Ok((first, rest)) => match dual_host::classify_slot_clear_ack(first, &rest) {
+    match coord.ble_legacy_own_unlink(generation, payload).await {
+        Ok(reply) => match reply.split_first().map(|(&first, rest)| dual_host::classify_slot_clear_ack(first, rest))
+            .unwrap_or(SlotClearAck::Unrecognised) {
             SlotClearAck::Cleared => {
                 clear_local_pairing(coord).await;
                 forget_session_bond(coord).await;
@@ -1384,20 +1414,21 @@ async fn clear_own_slot(coord: &Arc<Coordinator>, target: Option<u8>) -> Respons
                 Response::Ok("CLEARED_SLOT_UNPAIRED".into())
             }
             SlotClearAck::Refused => {
-                warn!("SLOT_CLEAR (own): device refused 0x{:02x} {:?}", first, rest);
+                warn!("SLOT_CLEAR (own): device refused {:?}", reply);
                 Response::Error("SLOT_CLEAR_REFUSED".into())
             }
             SlotClearAck::Unrecognised => {
-                warn!("SLOT_CLEAR (own): unexpected response 0x{:02x} {:?}", first, rest);
-                clear_local_pairing(coord).await;
-                Response::Ok("CLEARED_UNCONFIRMED".into())
+                warn!("SLOT_CLEAR (own): unexpected response {:?}", reply);
+                Response::Error("SLOT_CLEAR_UNCONFIRMED".into())
             }
         },
         Err(e) => {
-            // Expected on the happy path: the reboot takes the answer with it.
-            info!("SLOT_CLEAR (own): no answer ({}) — device most likely rebooted after clearing", e);
-            clear_local_pairing(coord).await;
-            Response::Ok("CLEARED_UNCONFIRMED".into())
+            if e.write_confirmed && e.link_disconnected {
+                clear_local_pairing(coord).await;
+                Response::Ok("CLEARED_UNCONFIRMED".into())
+            } else {
+                Response::Error(format!("SLOT_CLEAR_UNCONFIRMED:{}", e.message))
+            }
         }
     }
 }
@@ -1408,6 +1439,7 @@ async fn clear_own_slot(coord: &Arc<Coordinator>, target: Option<u8>) -> Respons
 /// ungated and reboots the device, other runs a fingerprint gate and keeps
 /// the link. So the path is resolved from SLOT_STATUS *before* sending.
 async fn handle_slot_clear(coord: &Arc<Coordinator>, slot: Option<u8>) -> Response {
+    let generation = coord.ble_generation.load(Ordering::Acquire);
     if !coord.is_connected.load(Ordering::Relaxed) {
         // Clearing a far slot needs a fingerprint on the device, so it
         // cannot happen offline. Clearing our own can: drop local state and
@@ -1419,6 +1451,16 @@ async fn handle_slot_clear(coord: &Arc<Coordinator>, slot: Option<u8>) -> Respon
             }
             Some(_) => Response::Error("NOT_CONNECTED".into()),
         };
+    }
+
+    use immurok_common::fp_routing as routing;
+    match coord.ble_send(routing::READ, vec![routing::CAPS]).await {
+        Ok((0xff, rest)) if rest.is_empty() => {}
+        Ok((routing::READ, rest)) if rest == [protocol::RSP_ERR_NOT_PAIRED] => {}
+        Ok((0, body)) if routing::RoutingStatus::parse(&body).is_some() => {
+            return Response::Error("USE_MANAGED_UNLINK".into());
+        }
+        _ => return Response::Error("ROUTING_STATUS_UNAVAILABLE".into()),
     }
 
     // Only query the device when a target was named — a bare clear is
@@ -1433,7 +1475,7 @@ async fn handle_slot_clear(coord: &Arc<Coordinator>, slot: Option<u8>) -> Respon
     };
 
     match dual_host::resolve_clear_path(slot, status) {
-        ClearPath::Own => clear_own_slot(coord, slot).await,
+        ClearPath::Own => clear_own_slot(coord, slot, generation).await,
         ClearPath::Other(target) => {
             match coord
                 .ble_send_fp_gated(protocol::CMD_SLOT_CLEAR, vec![target])

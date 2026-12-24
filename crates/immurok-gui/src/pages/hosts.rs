@@ -16,6 +16,7 @@ use libadwaita as adw;
 
 use immurok_client::hosts::{clear_other_slot, clear_own_slot, HostSlots};
 use immurok_client::status::DeviceStatus;
+use immurok_client::fp_routing::{self, Change, RoutingStatus};
 
 use crate::errors::friendly;
 use crate::gate_dialog;
@@ -36,6 +37,9 @@ enum Action {
     Pair,
     Unpair,
     Unbind(u8),
+    AddPc(u8),
+    Restore(u8),
+    ManagedUnlink(u8),
 }
 
 struct HostCard {
@@ -46,6 +50,7 @@ struct HostCard {
     action: gtk::Button,
     other_hint: gtk::Label,
     pending: Cell<Option<Action>>,
+    restore: gtk::Button,
 }
 
 impl HostCard {
@@ -84,7 +89,9 @@ impl HostCard {
         inner.append(&state);
         inner.append(&action);
         inner.append(&other_hint);
-        Self { root, icon, badge, state, action, other_hint, pending: Cell::new(None) }
+        let restore = gtk::Button::builder().label("Restore unlock assignments").visible(false).build();
+        inner.append(&restore);
+        Self { root, icon, badge, state, action, other_hint, pending: Cell::new(None), restore }
     }
 
     fn show(&self, bound: bool, mine: bool, this_computer: bool) {
@@ -109,7 +116,9 @@ impl HostCard {
             self.action.set_label(match a {
                 Action::Pair => "Link This Computer",
                 Action::Unpair => "Unlink",
-                Action::Unbind(_) => "Unlink",
+                Action::Unbind(_) | Action::ManagedUnlink(_) => "Unlink",
+                Action::AddPc(_) => "Add PC",
+                Action::Restore(_) => "Restore unlock assignments",
             });
         }
     }
@@ -143,6 +152,8 @@ pub struct HostsGroup {
     paired: Cell<bool>,
     connected: Cell<bool>,
     slots: Cell<Option<HostSlots>>,
+    routing: Cell<Option<RoutingStatus>>,
+    routing_unavailable: Cell<bool>,
     busy: Cell<bool>,
     simple_pending: Cell<Option<Action>>,
 }
@@ -192,6 +203,8 @@ impl HostsGroup {
             paired: Cell::new(false),
             connected: Cell::new(false),
             slots: Cell::new(None),
+            routing: Cell::new(None),
+            routing_unavailable: Cell::new(false),
             busy: Cell::new(false),
             simple_pending: Cell::new(None),
         });
@@ -215,6 +228,14 @@ impl HostsGroup {
             }
         });
         this.simple_label.set_text("Connecting to daemon…");
+        for (index, card) in this.cards.iter().enumerate() {
+            let weak = Rc::downgrade(&this);
+            card.restore.connect_clicked(move |_| {
+                if let Some(group) = weak.upgrade() {
+                    group.run(Action::Restore(index as u8 + 1));
+                }
+            });
+        }
         this
     }
 
@@ -232,10 +253,12 @@ impl HostsGroup {
 
     /// Feed the Dashboard's poll result. Skipped while an operation is
     /// running so a tick cannot stomp the buttons mid-flight.
-    pub fn apply(&self, status: &DeviceStatus, paired: bool, slots: Option<HostSlots>) {
+    pub fn apply(&self, status: &DeviceStatus, paired: bool, slots: Option<HostSlots>, routing: Result<Option<RoutingStatus>, String>) {
         self.paired.set(paired);
         self.connected.set(status.connected);
         self.slots.set(slots);
+        self.routing_unavailable.set(routing.is_err());
+        self.routing.set(routing.ok().flatten());
         if self.busy.get() {
             return;
         }
@@ -245,6 +268,7 @@ impl HostsGroup {
     pub fn apply_daemon_down(&self) {
         self.connected.set(false);
         self.slots.set(None);
+        self.routing.set(None);
         if self.busy.get() {
             return;
         }
@@ -276,6 +300,10 @@ impl HostsGroup {
                 "Device not connected. Link status will appear once connected.",
                 paired.then_some(Action::Unpair),
             );
+            return;
+        }
+        if self.routing_unavailable.get() {
+            simple_mode("Fingerprint assignment status is temporarily unavailable.", None);
             return;
         }
         let Some(slots) = slots else {
@@ -313,6 +341,21 @@ impl HostsGroup {
             let bound = slots.bound(n);
             let mine = n == target;
             card.show(bound, mine, slots.mine == Some(n));
+            card.restore.set_visible(false);
+            if let Some(routing) = self.routing.get() {
+                if paired && slots.mine.is_some() {
+                    let last = bound && !slots.both_bound();
+                    card.pending.set(if last { None } else {
+                        Some(if bound { Action::ManagedUnlink(n) } else { Action::AddPc(n) })
+                    });
+                    card.action.set_label(if bound { "Unlink" } else { "Add PC" });
+                    card.action.set_visible(!last);
+                    card.other_hint.set_text("Link another PC before unlinking this one.");
+                    card.other_hint.set_visible(last);
+                    card.restore.set_visible(bound && routing.dormant & (1 << (n - 1)) != 0);
+                    continue;
+                }
+            }
             if !mine && bound {
                 if paired {
                     card.show_unbind(n);
@@ -322,7 +365,9 @@ impl HostsGroup {
             }
         }
         self.stack.set_visible_child_name("cards");
-        self.hint.set_text(if slots.both_bound() {
+        self.hint.set_text(if self.routing.get().is_some() {
+            "Fingerprints are assigned on the Fingerprints page."
+        } else if slots.both_bound() {
             "Both host slots are in use. To swap one out, unlink it on that computer first."
         } else {
             "This device can be linked to up to two computers. Touch the switch fingerprint to move between them."
@@ -333,6 +378,7 @@ impl HostsGroup {
         self.busy.set(busy);
         for c in &self.cards {
             c.action.set_sensitive(!busy);
+            c.restore.set_sensitive(!busy);
         }
         self.simple_button.set_sensitive(!busy);
         if !busy {
@@ -351,8 +397,62 @@ impl HostsGroup {
                 Action::Unpair => this.unpair(&win).await,
                 Action::Pair => this.pair().await,
                 Action::Unbind(n) => this.unbind(&win, n).await,
+                Action::AddPc(n) => this.manage(&win, n, action).await,
+                Action::Restore(n) => this.manage(&win, n, action).await,
+                Action::ManagedUnlink(n) => this.manage(&win, n, action).await,
             }
         });
+    }
+
+    async fn manage(self: &Rc<Self>, win: &gtk::Window, n: u8, action: Action) {
+        let Some(status) = self.routing.get() else { return; };
+        let (title, message) = match action {
+            Action::AddPc(_) => ("Add another PC", "Open a short linking window. Open immurok on the new PC and choose Link This Computer."),
+            Action::Restore(_) => ("Restore unlock assignments", ""),
+            Action::ManagedUnlink(_) => ("Unlink PC", "This PC will stop receiving unlock events. Its routes will stay dormant."),
+            _ => return,
+        };
+        self.set_busy(true);
+        let mut revision = status.revision;
+        let message = if matches!(action, Action::Restore(_)) {
+            let Some(Ok(Some(snapshot))) = run_blocking(fp_routing::snapshot).await else {
+                self.toast("Could not load the assignments to restore. Try again.");
+                self.set_busy(false);
+                return;
+            };
+            revision = snapshot.status.revision;
+            let names: Vec<_> = snapshot.fingers.iter().enumerate().filter_map(|(slot, route)| {
+                let route = route.as_ref().filter(|route| route.host == n)?;
+                Some(if route.name.is_empty() { format!("Finger {}", slot + 1) } else { route.name.clone() })
+            }).collect();
+            let names = if names.is_empty() { "None".to_owned() } else { names.join(", ") };
+            format!("Restore the saved unlock assignments for PC {n}?\n\nAffected fingerprints: {names}")
+        } else {
+            message.to_owned()
+        };
+        if !confirm(win, title, &message, "Continue").await {
+            self.set_busy(false);
+            return;
+        }
+        let cancel = fp_routing::SaveCancellation::default();
+        let request = cancel.clone();
+        let result = gate_dialog::run_with_cancel(win, title, "Touch an enrolled finger on the device to confirm.", move || {
+            let change = match action {
+                Action::AddPc(_) => Change::Add(n),
+                Action::Restore(_) => Change::Restore(n),
+                Action::ManagedUnlink(_) => Change::Unlink(n),
+                _ => unreachable!(),
+            };
+            fp_routing::save_cancellable(revision, change, &request)
+        }, move || cancel.cancel()).await;
+        if let Some(result) = result {
+            match result {
+                Ok(()) if matches!(action, Action::AddPc(_)) => self.toast("Linking window opened. Continue on the new PC."),
+                Ok(()) => self.toast("Host settings saved"),
+                Err(error) => self.toast(&format!("Host settings not saved: {}", glib::markup_escape_text(&error))),
+            }
+        }
+        self.set_busy(false);
     }
 
     async fn unpair(self: &Rc<Self>, win: &gtk::Window) {

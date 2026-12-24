@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
@@ -30,7 +30,7 @@ use immurok_common::protocol::*;
 use immurok_common::security;
 use immurok_common::types::{EnrollEvent, PairProgress, PairingData};
 
-use crate::coordinator::{BleCommand, BleResult, Coordinator, KeyCacheUpdate};
+use crate::coordinator::{BleCommand, BleResult, CommandFailure, Coordinator, KeyCacheUpdate};
 use crate::keystore;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -272,6 +272,8 @@ struct HelperIO {
     /// vanished without a Connected=false signal left the daemon "connected"
     /// forever, every write failing, no reconnect ever attempted.
     link_lost: Option<String>,
+    reset_required: bool,
+    disconnected: Arc<AtomicBool>,
 }
 
 /// BlueZ error texts that mean the device is no longer reachable on this
@@ -287,6 +289,13 @@ fn is_link_lost_error(msg: &str) -> bool {
 }
 
 impl HelperIO {
+    async fn cancel_legacy_gate(&mut self) {
+        // Legacy cancellation and gate completion use indistinguishable replies.
+        // Retire the link before the worker can install another response waiter.
+        self.reset_required = true;
+        let _ = self.cmd_write(&[CMD_GATE_CANCEL, 0]).await;
+    }
+
     /// Write a byte slice to the CMD characteristic via the helper.
     async fn cmd_write(&mut self, data: &[u8]) -> Result<(), String> {
         let line = format!("CMD_WRITE:{}\n", hex::encode(data));
@@ -820,6 +829,7 @@ async fn connect_and_serve(
     // 跳过；紧接着的挑战同样失败，却走进 Err 分支「assuming verified」。
     // 结果就是：一个字节都没成功交换过的会话，对外报告已验证。
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let disconnected = Arc::new(AtomicBool::new(false));
 
     // Spawn reader task that reads ALL lines from helper stdout and routes them
     {
@@ -827,6 +837,7 @@ async fn connect_and_serve(
         let response_tx = response_tx;
         let disconnect_tx = disconnect_tx;
         let mut ready_tx = Some(ready_tx);
+        let disconnected = Arc::clone(&disconnected);
 
         tokio::spawn(async move {
             use tokio::io::{AsyncBufReadExt, BufReader};
@@ -858,6 +869,7 @@ async fn connect_and_serve(
                 } else if trimmed == "DISCONNECT" {
                     // Device disconnected
                     info!("BLE helper: device disconnected");
+                    disconnected.store(true, Ordering::Release);
                     let _ = disconnect_tx.send(()).await;
                     break;
                 } else {
@@ -874,6 +886,8 @@ async fn connect_and_serve(
         stdin: child_stdin,
         response_rx,
         link_lost: None,
+        reset_required: false,
+        disconnected,
     };
 
     // 等 helper 就绪再往下走。等不到就结束会话，让外层重连 —— 总比对着一个
@@ -890,6 +904,7 @@ async fn connect_and_serve(
         }
     }
 
+    coordinator.ble_generation.fetch_add(1, Ordering::Release);
     coordinator.is_connected.store(true, Ordering::Relaxed);
     coordinator.is_device_verified.store(false, Ordering::Relaxed);
     coordinator.challenge_verified.store(false, Ordering::Relaxed);
@@ -1062,6 +1077,28 @@ async fn connect_and_serve(
 
     // Main serve loop
     loop {
+        if helper.reset_required {
+            coordinator.is_connected.store(false, Ordering::Relaxed);
+            coordinator.challenge_verified.store(false, Ordering::Relaxed);
+            abort_pending(&mut state);
+            helper.quit().await;
+            let bus = zbus::Connection::system().await?;
+            let device = zbus::Proxy::new(&bus, "org.bluez", device_path.as_str(), "org.bluez.Device1").await?;
+            loop {
+                let result = tokio::time::timeout(
+                    Duration::from_secs(2), device.call::<_, _, ()>("Disconnect", &()),
+                ).await;
+                if matches!(result, Ok(Ok(()))) ||
+                    matches!(device.get_property::<bool>("Connected").await, Ok(false)) {
+                    break;
+                }
+                if matches!(&result, Ok(Err(e)) if is_link_lost_error(&e.to_string())) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            return Err("BLE transaction cancelled; link reset".into());
+        }
         // A write inside the previous iteration found the link gone. End
         // the session here rather than waiting for a DISCONNECT that may
         // never come (the device object can disappear without one).
@@ -1120,6 +1157,9 @@ async fn route_notification(
     let len = data.len();
     if len == 0 { return; }
     let first = data[0];
+    if matches!(data, [immurok_common::fp_routing::MANAGEMENT_CANCEL, _]) {
+        return;
+    }
 
     // debug, not info: frames carry secrets (KEY_READ replies, OTP codes).
     // Only `--debug` turns this on.
@@ -1128,7 +1168,7 @@ async fn route_notification(
           state.pending_response.is_some());
 
     // 1. Signed FP match: [0x21][page_id:2B LE][hmac:8B] = 11 bytes
-    if first == NOTIFY_FP_MATCH_SIGNED && len == 11 {
+    if matches!(first, NOTIFY_FP_MATCH_SIGNED | NOTIFY_SCREEN_UNLOCK) && len == 11 {
         handle_fp_match_signed(data, state, coordinator, helper).await;
         return;
     }
@@ -1366,8 +1406,10 @@ async fn handle_fp_match_signed(
     let mut hmac_val = [0u8; 8];
     hmac_val.copy_from_slice(&data[3..11]);
 
-    // Pairing FP-gate: skip HMAC, just ACK
-    if state.pair_fp_gate {
+    let screen_only = data[0] == NOTIFY_SCREEN_UNLOCK;
+
+    // The pairing exception only applies to the stock match notification.
+    if state.pair_fp_gate && !screen_only {
         info!("Pair FP-gate: page_id={} (skip HMAC)", page_id);
         send_ack(helper).await;
         return;
@@ -1380,16 +1422,31 @@ async fn handle_fp_match_signed(
     };
     drop(pairing);
 
-    if !security::verify_fp_match_signed(&key, page_id, &hmac_val) {
+    let valid = if screen_only {
+        page_id < u16::from(immurok_common::fp_routing::FINGERS)
+            && coordinator.challenge_verified.load(Ordering::Relaxed)
+            && security::verify_screen_unlock_signed(&key, page_id, &hmac_val)
+    } else {
+        security::verify_fp_match_signed(&key, page_id, &hmac_val)
+    };
+    if !valid {
         warn!("FP match HMAC failed (page_id={})", page_id);
         return;
     }
 
     info!("Fingerprint match: page_id={}", page_id);
-    send_ack(helper).await;
+    if screen_only {
+        if let Err(e) = helper.cmd_write(&[CMD_FP_MATCH_ACK, 1, 1]).await {
+            warn!("Screen unlock ACK failed: {}", e);
+        }
+    } else {
+        send_ack(helper).await;
+    }
 
     // During FP-gate, the match is just for verification — don't route to coordinator
-    if !state.gate_pending && !state.auth_pending {
+    if screen_only {
+        coordinator.on_screen_unlock_match().await;
+    } else if !state.gate_pending && !state.auth_pending {
         coordinator.on_fp_match(page_id).await;
     }
 }
@@ -1733,6 +1790,21 @@ async fn send_command_inner(
     payload: &[u8],
     timeout_secs: u64,
 ) -> Result<Vec<u8>, String> {
+    send_command_with_cancel(
+        helper, state, coordinator, notify_rx, cmd, payload, timeout_secs, std::future::pending(),
+    ).await.map_err(|error| error.message)
+}
+
+async fn send_command_with_cancel(
+    helper: &mut HelperIO,
+    state: &mut BleState,
+    coordinator: &Arc<Coordinator>,
+    notify_rx: &mut mpsc::Receiver<Vec<u8>>,
+    cmd: u8,
+    payload: &[u8],
+    timeout_secs: u64,
+    cancelled: impl std::future::Future<Output = ()>,
+) -> Result<Vec<u8>, CommandFailure> {
     let mut packet = Vec::with_capacity(2 + payload.len());
     packet.push(cmd);
     packet.push(payload.len() as u8);
@@ -1747,47 +1819,63 @@ async fn send_command_inner(
     state.pending_response.take(); // drop stale
     state.pending_response = Some(tx);
 
-    helper.cmd_write(&packet).await?;
+    if let Err(error) = helper.cmd_write(&packet).await {
+        state.pending_response.take();
+        return Err(CommandFailure::before_write(error));
+    }
 
     // Inner loop: process notifications while waiting for our response
+    // Finish the helper's write exchange before observing cancellation so its
+    // write acknowledgement cannot be mistaken for the cancel write's result.
+    tokio::pin!(cancelled);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     loop {
         tokio::select! {
+            biased;
             result = &mut rx => {
-                return result.map_err(|_| format!("response dropped: 0x{:02x}", cmd));
+                return result.map_err(|_| CommandFailure::after_write(
+                    format!("response dropped: 0x{cmd:02x}"), helper.disconnected.load(Ordering::Acquire),
+                ));
             }
-            Some(data) = notify_rx.recv() => {
-                route_notification(&data, state, coordinator, helper).await;
+            _ = &mut cancelled => {
+                state.pending_response.take();
+                return Err(CommandFailure::after_write(format!("cancelled: 0x{cmd:02x}"), false));
+            }
+            notification = notify_rx.recv() => {
+                match notification {
+                    Some(data) => route_notification(&data, state, coordinator, helper).await,
+                    None => {
+                        state.pending_response.take();
+                        return Err(CommandFailure::after_write(
+                            format!("notification stream closed: 0x{cmd:02x}"),
+                            helper.disconnected.load(Ordering::Acquire),
+                        ));
+                    }
+                }
             }
             _ = tokio::time::sleep_until(deadline) => {
                 state.pending_response.take();
-                return Err(format!("timeout: 0x{:02x}", cmd));
+                return Err(CommandFailure::after_write(
+                    format!("timeout: 0x{cmd:02x}"), helper.disconnected.load(Ordering::Acquire),
+                ));
             }
         }
     }
 }
 
-/// Marks `coordinator.gate_active` for exactly as long as the BLE worker is
-/// parked in the gate wait loop below — i.e. exactly as long as there is a
-/// waiter registered on `coordinator.gate_cancel`.
-///
-/// A guard rather than plain stores because the loop has several exits
-/// (resolved / cancelled / timeout / `?` on an await inside
-/// `route_notification`): leaving the flag set would make the next
-/// `GATE:CANCEL` fire `notify_one()` with nobody waiting, and the stored
-/// permit would cancel a later, unrelated gate.
-struct GateActiveGuard<'a>(&'a Arc<Coordinator>);
+struct GateActiveGuard<'a>(&'a Coordinator);
 
 impl GateActiveGuard<'_> {
-    fn arm(coordinator: &Arc<Coordinator>) -> GateActiveGuard<'_> {
-        coordinator.gate_active.store(true, Ordering::SeqCst);
-        GateActiveGuard(coordinator)
+    fn arm(coordinator: &Coordinator, cmd: u8) -> (GateActiveGuard<'_>, oneshot::Receiver<()>) {
+        let (cancel, cancelled) = oneshot::channel();
+        *coordinator.active_gate_cancel.lock().unwrap() = Some((cmd, cancel));
+        (GateActiveGuard(coordinator), cancelled)
     }
 }
 
 impl Drop for GateActiveGuard<'_> {
     fn drop(&mut self) {
-        self.0.gate_active.store(false, Ordering::SeqCst);
+        self.0.active_gate_cancel.lock().unwrap().take();
     }
 }
 
@@ -1799,8 +1887,23 @@ async fn send_fp_gated_inner(
     notify_rx: &mut mpsc::Receiver<Vec<u8>>,
     cmd: u8,
     payload: &[u8],
+    reply: &mut oneshot::Sender<BleResult>,
 ) -> BleResult {
-    let rsp = send_command_inner(helper, state, coordinator, notify_rx, cmd, payload, BLE_COMMAND_TIMEOUT_SECS).await?;
+    let (_gate, mut cancelled) = GateActiveGuard::arm(coordinator, cmd);
+    let rsp = match send_command_with_cancel(
+        helper, state, coordinator, notify_rx, cmd, payload, BLE_COMMAND_TIMEOUT_SECS, async {
+            tokio::select! {
+                _ = reply.closed() => {},
+                _ = &mut cancelled => {},
+            }
+        },
+    ).await {
+        Ok(rsp) => rsp,
+        Err(error) => {
+            helper.cancel_legacy_gate().await;
+            return Err(error.message);
+        }
+    };
     if rsp.is_empty() { return Err("empty response".into()); }
 
     let status = rsp[0];
@@ -1829,13 +1932,6 @@ async fn send_fp_gated_inner(
     state.auth_failures = 0;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(BLE_FP_GATE_TIMEOUT_SECS);
-    // Armed for the wait loop: over this span a `gate_cancel` notification
-    // is guaranteed to be picked up — a `notify_one` that lands while the
-    // select body runs is stored as a permit and consumed by the next
-    // iteration's `notified()`. `handle_gate_cancel` /
-    // `handle_fp_enroll_cancel` key off this flag; the guard clears it on
-    // every exit (cancel / timeout / resolved / error).
-    let _gate_active = GateActiveGuard::arm(coordinator);
     let gate_result = loop {
         tokio::select! {
             result = &mut gate_rx => {
@@ -1849,16 +1945,20 @@ async fn send_fp_gated_inner(
             // parked here, so a GATE_CANCEL submitted via BleCommand would
             // queue behind us. Fire it on the wire directly through the
             // helper and treat the gate as a failure.
-            _ = coordinator.gate_cancel.notified() => {
+            _ = async { tokio::select! {
+                _ = reply.closed() => {},
+                _ = &mut cancelled => {},
+            } } => {
                 info!("FP-gate cancelled by caller");
                 state.gate_tx.take();
                 state.gate_pending = false;
-                let _ = helper.cmd_write(&[CMD_GATE_CANCEL, 0x00]).await;
+                helper.cancel_legacy_gate().await;
                 return Err("FP-gate cancelled".into());
             }
             _ = tokio::time::sleep_until(deadline) => {
                 state.gate_tx.take();
                 state.gate_pending = false;
+                helper.cancel_legacy_gate().await;
                 return Err("FP-gate timeout".into());
             }
         }
@@ -1870,6 +1970,100 @@ async fn send_fp_gated_inner(
         (false, Some(e)) => Err(format!("FP-gate failed: 0x{:02x}", e)),
         (false, None) => Err("FP-gate failed".into()),
     }
+}
+
+async fn send_routing_write(
+    helper: &mut HelperIO,
+    state: &mut BleState,
+    coordinator: &Arc<Coordinator>,
+    notify_rx: &mut mpsc::Receiver<Vec<u8>>,
+    payload: &[u8],
+    mut cancelled: oneshot::Receiver<()>,
+) -> BleResult {
+    use immurok_common::fp_routing::{DELETE_COMMITTED, DELETE_FAILED, DELETE_FINGER, MANAGEMENT_CANCEL, UNLINK_COMMITTED, WRITE};
+    let delete = payload[2] == DELETE_FINGER;
+    if !matches!(cancelled.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        return Err("Routing request cancelled".into());
+    }
+    let mut cancellation_received = false;
+    let initial = send_command_with_cancel(
+        helper, state, coordinator, notify_rx, WRITE, payload, BLE_COMMAND_TIMEOUT_SECS, async {
+            let _ = (&mut cancelled).await;
+            cancellation_received = true;
+        },
+    ).await;
+    if let Ok(frame) = &initial {
+        if let [status] = frame.as_slice() {
+            if *status != RSP_WAIT_FP && !(delete && *status == RSP_OK) {
+                return Ok((*status, vec![]));
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(BLE_FP_GATE_TIMEOUT_SECS);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled, if !cancellation_received => break,
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    frame = notify_rx.recv() => match frame.as_deref() {
+                        Some([WRITE, status]) if delete => return Ok((*status, vec![])),
+                        Some([status @ (0 | 0x06 | 0xf6 | 0xfd | 0xfe | 0xff)])
+                            if !delete || *status != RSP_OK => {
+                            return Ok((*status, vec![]));
+                        }
+                        Some(frame) => route_notification(frame, state, coordinator, helper).await,
+                        None => break,
+                    },
+                }
+            }
+        }
+    }
+
+    // A terminal reply can race cancellation. Only the tagged acknowledgement
+    // closes the command boundary. Legacy firmware requires a link reset.
+    helper.reset_required = true;
+    let mut unlink_committed = false;
+    let mut deleted_status = None;
+    if helper.cmd_write(&[MANAGEMENT_CANCEL, 0]).await.is_ok() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(BLE_COMMAND_TIMEOUT_SECS);
+        while let Ok(Some(frame)) = tokio::time::timeout_at(deadline, notify_rx.recv()).await {
+            if matches!(frame.as_slice(), [MANAGEMENT_CANCEL, RSP_OK | RSP_BUSY | UNLINK_COMMITTED]) {
+                unlink_committed |= frame[1] == UNLINK_COMMITTED && payload[2] == 4;
+                helper.reset_required = false;
+                break;
+            }
+            if let [MANAGEMENT_CANCEL, status @ (DELETE_COMMITTED | DELETE_FAILED)] = frame.as_slice() {
+                if delete {
+                    deleted_status = Some(if *status == DELETE_COMMITTED { RSP_OK } else { RSP_ERROR });
+                    helper.reset_required = false;
+                    break;
+                }
+            }
+            if let [WRITE, status] = frame.as_slice() {
+                if delete { deleted_status = Some(*status); }
+            }
+            if frame == [RSP_OK] && payload[2] == 4 {
+                unlink_committed = true;
+            }
+            route_notification(&frame, state, coordinator, helper).await;
+        }
+    }
+    if let Some(status) = deleted_status {
+        return Ok((status, vec![]));
+    }
+    if payload[2] == 4 {
+        // A link drop can take the cancel write with it after the terminal
+        // response has already reached the helper.
+        while let Ok(frame) = notify_rx.try_recv() {
+            if frame == [RSP_OK] {
+                unlink_committed = true;
+            } else {
+                route_notification(&frame, state, coordinator, helper).await;
+            }
+        }
+    }
+    if unlink_committed {
+        return Ok((RSP_OK, vec![]));
+    }
+    Err("Routing request cancelled or timed out".into())
 }
 
 // ── Pairing ─────────────────────────────────────────────────────────────────
@@ -2215,12 +2409,18 @@ async fn do_auth_request(
     coordinator: &Arc<Coordinator>,
     notify_rx: &mut mpsc::Receiver<Vec<u8>>,
 ) -> Result<bool, String> {
-    let rsp = send_command_inner(helper, state, coordinator, notify_rx, CMD_AUTH_REQUEST, &[], BLE_COMMAND_TIMEOUT_SECS).await?;
-    if rsp.is_empty() { return Err("empty response".into()); }
-
-    let status = rsp[0];
-    if status == RSP_OK { return Ok(true); } // cooldown
-    if status != RSP_WAIT_FP { return Err(format!("AUTH_REQUEST failed: 0x{:02x}", status)); }
+    let rsp = match send_command_inner(
+        helper, state, coordinator, notify_rx, CMD_AUTH_REQUEST, &[], BLE_COMMAND_TIMEOUT_SECS,
+    ).await {
+        Ok(rsp) => rsp,
+        Err(error) => {
+            helper.cancel_legacy_gate().await;
+            return Err(error);
+        }
+    };
+    if rsp != [RSP_WAIT_FP] {
+        return Ok(false);
+    }
 
     // Wait for [00] (success) or [07] (not match) via auth_pending
     let (auth_tx, mut auth_rx) = oneshot::channel();
@@ -2247,12 +2447,13 @@ async fn do_auth_request(
                 info!("AUTH cancelled by dialog/caller");
                 state.auth_tx.take();
                 state.auth_pending = false;
-                let _ = helper.cmd_write(&[CMD_GATE_CANCEL, 0x00]).await;
+                helper.cancel_legacy_gate().await;
                 return Ok(false);
             }
             _ = tokio::time::sleep_until(deadline) => {
                 state.auth_tx.take();
                 state.auth_pending = false;
+                helper.cancel_legacy_gate().await;
                 return Ok(false); // timeout
             }
         }
@@ -2263,6 +2464,12 @@ async fn do_auth_request(
 
 // ── BLE command handler ─────────────────────────────────────────────────────
 
+fn request_in_current_session<T>(
+    requested: usize, current: usize, reply: &oneshot::Sender<T>,
+) -> bool {
+    requested == current && !reply.is_closed()
+}
+
 async fn handle_ble_command(
     cmd: BleCommand,
     helper: &mut HelperIO,
@@ -2270,16 +2477,46 @@ async fn handle_ble_command(
     coordinator: &Arc<Coordinator>,
     notify_rx: &mut mpsc::Receiver<Vec<u8>>,
 ) {
+    let current = coordinator.ble_generation.load(Ordering::Acquire);
     match cmd {
-        BleCommand::SendCommand { cmd: c, payload, reply } => {
+        BleCommand::SendCommand { generation, cmd: c, payload, reply } => {
+            if !request_in_current_session(generation, current, &reply) {
+                let _ = reply.send(Err("BLE connection changed".into()));
+                return;
+            }
             let result = send_command_inner(helper, state, coordinator, notify_rx, c, &payload, BLE_COMMAND_TIMEOUT_SECS).await;
+            if c == CMD_GATE_CANCEL && result.is_err() {
+                helper.reset_required = true;
+            }
             let _ = reply.send(match result {
                 Ok(data) => { let s = data.first().copied().unwrap_or(RSP_ERROR); Ok((s, data[1..].to_vec())) }
                 Err(e) => Err(e),
             });
         }
-        BleCommand::SendFpGated { cmd: c, payload, reply } => {
-            let result = send_fp_gated_inner(helper, state, coordinator, notify_rx, c, &payload).await;
+        BleCommand::SendFpGated { generation, cmd: c, payload, mut reply } => {
+            if !request_in_current_session(generation, current, &reply) {
+                let _ = reply.send(Err("BLE connection changed".into()));
+                return;
+            }
+            let result = send_fp_gated_inner(helper, state, coordinator, notify_rx, c, &payload, &mut reply).await;
+            let _ = reply.send(result);
+        }
+        BleCommand::RoutingWrite { generation, payload, cancelled, reply } => {
+            let result = if request_in_current_session(generation, current, &reply) &&
+                coordinator.challenge_verified.load(Ordering::Relaxed) {
+                send_routing_write(helper, state, coordinator, notify_rx, &payload, cancelled).await
+            } else {
+                Err("BLE connection changed".into())
+            };
+            let _ = reply.send(result);
+        }
+        BleCommand::LegacyOwnUnlink { generation, payload, reply } => {
+            let result = if request_in_current_session(generation, current, &reply) {
+                send_command_with_cancel(helper, state, coordinator, notify_rx, CMD_SLOT_CLEAR,
+                    &payload, BLE_COMMAND_TIMEOUT_SECS, std::future::pending()).await
+            } else {
+                Err(CommandFailure::before_write("BLE connection changed before write".into()))
+            };
             let _ = reply.send(result);
         }
         BleCommand::Pair { reply } => {
@@ -2294,8 +2531,12 @@ async fn handle_ble_command(
                 .await;
             let _ = reply.send(result);
         }
-        BleCommand::AuthRequest { reply } => {
-            let result = do_auth_request(helper, state, coordinator, notify_rx).await;
+        BleCommand::AuthRequest { generation, reply } => {
+            let result = if request_in_current_session(generation, current, &reply) {
+                do_auth_request(helper, state, coordinator, notify_rx).await
+            } else {
+                Ok(false)
+            };
             let _ = reply.send(result);
         }
         BleCommand::OtaWriteRead { data, timeout_ms, reply } => {
@@ -2389,6 +2630,15 @@ fn find_helper_script() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn queue_dispatch_requires_a_live_request_in_the_current_session() {
+        let (reply, requester) = tokio::sync::oneshot::channel::<()>();
+        assert!(super::request_in_current_session(7, 7, &reply));
+        assert!(!super::request_in_current_session(7, 8, &reply));
+        drop(requester);
+        assert!(!super::request_in_current_session(7, 7, &reply));
+    }
+
     use super::{classify_session_end, is_challenge_not_paired, is_link_lost_error, LinkVerdict};
     use immurok_common::protocol::{CMD_CHALLENGE, RSP_OK};
 

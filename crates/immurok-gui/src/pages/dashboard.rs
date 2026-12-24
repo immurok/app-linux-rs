@@ -16,6 +16,7 @@ use gtk4 as gtk;
 use libadwaita as adw;
 
 use immurok_client::hosts::{slot_status, HostSlots};
+use immurok_client::fp_routing::{self, RoutingStatus};
 use immurok_client::status::{query_paired, query_settings, query_status, DeviceStatus, Settings};
 
 use super::firmware::FirmwarePage;
@@ -138,25 +139,28 @@ impl DashboardPage {
                     Ok(s) if s.connected => slot_status().ok(),
                     _ => None,
                 };
-                (status, settings, paired, slots)
+                let routing = if paired && slots.is_some_and(|s| s.mine.is_some()) {
+                    fp_routing::status()
+                } else { Ok(None) };
+                (status, settings, paired, slots, routing)
             })
             .await;
             let Some(this) = weak.upgrade() else { return };
             this.polling.set(false);
             match result {
-                Some((Ok(status), settings, paired, slots)) => this.apply(&status, settings.as_ref(), paired, slots),
-                Some((Err(e), _, _, _)) => this.apply_daemon_down(&e),
+                Some((Ok(status), settings, paired, slots, routing)) => this.apply(&status, settings.as_ref(), paired, slots, routing),
+                Some((Err(e), _, _, _, _)) => this.apply_daemon_down(&e),
                 None => {}
             }
         });
     }
 
-    fn apply(&self, status: &DeviceStatus, settings: Option<&Settings>, paired: bool, slots: Option<HostSlots>) {
+    fn apply(&self, status: &DeviceStatus, settings: Option<&Settings>, paired: bool, slots: Option<HostSlots>, routing: Result<Option<RoutingStatus>, String>) {
         self.paired.set(paired);
         if let Some(s) = self.sidebar() {
             s.apply(status, paired);
         }
-        self.hosts.apply(status, paired, slots);
+        self.hosts.apply(status, paired, slots, routing);
 
         if let Some(f) = self.features() {
             match settings {

@@ -15,6 +15,10 @@ pub struct DaemonClient {
 }
 
 impl DaemonClient {
+    pub(crate) fn clone_stream(&self) -> Result<UnixStream, String> {
+        self.stream.try_clone().map_err(|e| e.to_string())
+    }
+
     /// Connect to the daemon socket (`/run/immurok/pam.sock` unless overridden
     /// — see `immurok_common::paths`).
     pub fn connect() -> Result<Self, String> {

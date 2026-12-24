@@ -101,6 +101,8 @@ pub enum Request {
     /// Dual-host: read slot occupancy. Answerable while unpaired — that is
     /// how a new host learns it is the second one.
     SlotStatus,
+    RoutingRead { finger: u8 },
+    RoutingWrite { hex: String },
     /// Dual-host: clear a host slot. `None` = the slot this host uses.
     SlotClear { slot: Option<u8> },
     /// Wipe the device: all fingerprints, all keys, both host slots.
@@ -286,6 +288,14 @@ pub fn parse_request(line: &str) -> Result<Request, ParseError> {
                 other => Err(ParseError::UnknownCommand(format!("PAIR:{other}"))),
             }
         }
+
+        "FP_ROUTE" => match parts.as_slice() {
+            [_, "READ", _] => Ok(Request::RoutingRead {
+                finger: parse_u8(&parts, 2, "FP_ROUTE:READ", "finger")?,
+            }),
+            [_, "WRITE", data] => Ok(Request::RoutingWrite { hex: data.to_string() }),
+            _ => Err(ParseError::UnknownCommand("FP_ROUTE".into())),
+        },
 
         "SLOT" => {
             let sub = require(&parts, 1, "SLOT", "subcommand")?;
